@@ -120,12 +120,70 @@ function localChangeHint(
 }
 
 /**
- * Nodes that are not what their Loro container holds: the schema required
- * content that Loro does not have, here or further down. They are built again
- * each time and never serve as the known state of their container, so that
- * the next write compares them with Loro in full and adds what is missing.
+ * The ids of the children in each list of children, as last read from Loro,
+ * for each mapping. Reading the list of a page of thousands of blocks costs
+ * more than everything else done for a change that someone else made, so it
+ * is read once and then kept in step: by the write path when it adds or
+ * removes a child, and by `clearChangedNodes` when Loro reports a change of
+ * the list.
+ */
+const CHILD_IDS = new WeakMap<
+  LoroNodeMapping,
+  Map<ContainerID, ContainerID[]>
+>();
+
+function childIdsOf(mapping: LoroNodeMapping): Map<ContainerID, ContainerID[]> {
+  let ids = CHILD_IDS.get(mapping);
+  if (ids == null) {
+    ids = new Map();
+    CHILD_IDS.set(mapping, ids);
+  }
+  return ids;
+}
+
+/** The write path changed a list of children: keep the ids read from it in step. */
+function childrenSpliced(
+  mapping: LoroNodeMapping,
+  list: LoroList,
+  index: number,
+  removed: number,
+  added: ContainerID[] = [],
+) {
+  const lists = CHILD_IDS.get(mapping);
+  if (lists == null || lists.size === 0) {
+    return;
+  }
+  lists.get(list.id)?.splice(index, removed, ...added);
+}
+
+/**
+ * Nodes that hold more than their Loro container does: Loro had content that
+ * the schema refuses (two people each deleted one of the last two blocks, and
+ * the page is left with none), and what the schema requires was added.
+ *
+ * Every editor adds the same, so everyone sees the same page. Nothing is
+ * written to Loro for it: each person who received the change would write a
+ * filler of their own. It is written when someone changes the node, and until
+ * then its children are not taken as the children Loro has.
  */
 const FILLED_NODES = new WeakSet<Node>();
+/** What was added to them: nodes that no Loro container backs yet. */
+const FILLER_NODES = new WeakSet<Node>();
+
+/** A node was completed for the schema: note what no container backs. */
+function markFilled(node: Node) {
+  FILLED_NODES.add(node);
+  node.descendants((child) => {
+    if (!WEAK_NODE_TO_LORO_CONTAINER_MAPPING.has(child)) {
+      FILLER_NODES.add(child);
+    }
+  });
+}
+
+/** Whether a node was added for the schema and is not in Loro yet. */
+export function isFillerNode(node: Node): boolean {
+  return FILLER_NODES.has(node);
+}
 
 export function createNodeFromLoroObj(
   schema: Schema,
@@ -156,22 +214,15 @@ export function createNodeFromLoroObj(
       throw new Error("Invalid nodeName");
     }
 
-    const mappedChildren = children
-      .toArray()
-      .flatMap((child) => createNodeFromLoroObj(schema, child as any, mapping))
-      .filter((n) => n !== null);
+    const mappedChildren = createChildrenFromLoro(schema, children, mapping);
 
     try {
       retval = schema.node(nodeName, attributes.toJSON(), mappedChildren);
-      if (mappedChildren.some((child) => FILLED_NODES.has(child))) {
-        FILLED_NODES.add(retval);
-      }
     } catch (e) {
       // An error occurred while creating the node.
       // This is probably a result of a concurrent action: two people each
       // deleted one of the last two blocks, and the document is left with
-      // none. Keep the node, with what the schema requires added to it; the
-      // editor then writes that back.
+      // none. Keep the node, with what the schema requires added to it.
       retval =
         schema.nodes[nodeName]?.createAndFill(
           attributes.toJSON(),
@@ -180,7 +231,7 @@ export function createNodeFromLoroObj(
       if (retval == null) {
         console.error(e);
       } else {
-        FILLED_NODES.add(retval);
+        markFilled(retval);
       }
     }
   } else if (obj instanceof LoroText) {
@@ -208,7 +259,7 @@ export function createNodeFromLoroObj(
     throw new Error("Invalid LoroType");
   }
 
-  if (retval == null || (!Array.isArray(retval) && FILLED_NODES.has(retval))) {
+  if (retval == null) {
     mapping.delete(obj.id);
   } else {
     if (!Array.isArray(retval)) {
@@ -218,6 +269,55 @@ export function createNodeFromLoroObj(
   }
 
   return retval;
+}
+
+/** The nodes for a list of children, reading from Loro only what is not known. */
+function createChildrenFromLoro(
+  schema: Schema,
+  children: LoroChildrenListType,
+  mapping: LoroNodeMapping,
+): Node[] {
+  const lists = childIdsOf(mapping);
+  const listId = children.id;
+  const ids = lists.get(listId);
+  const nodes: Node[] = [];
+  const add = (built: Node | Node[] | null) => {
+    if (Array.isArray(built)) {
+      nodes.push(...built);
+    } else if (built != null) {
+      nodes.push(built);
+    }
+  };
+  if (ids != null && ids.length === children.length) {
+    let inStep = true;
+    for (let index = 0; index < ids.length && inStep; index++) {
+      const known = mapping.get(ids[index]);
+      if (known != null) {
+        add(known);
+        continue;
+      }
+      const child = children.get(index) as LoroContainer | undefined;
+      if (child == null || child.id !== ids[index]) {
+        // Not the list that was read: read it again.
+        inStep = false;
+        break;
+      }
+      add(createNodeFromLoroObj(schema, child as any, mapping));
+    }
+    if (inStep) {
+      return nodes;
+    }
+    nodes.length = 0;
+  }
+  const all = children.toArray();
+  lists.set(
+    listId,
+    all.map((child) => (child as LoroContainer).id),
+  );
+  for (const child of all) {
+    add(createNodeFromLoroObj(schema, child as any, mapping));
+  }
+  return nodes;
 }
 
 export function createLoroChild(
@@ -237,9 +337,9 @@ export function createLoroText(
   nodes: Node[],
   mapping: LoroNodeMapping,
 ): LoroText {
-  const obj = parentList
-    .insertContainer(pos ?? parentList.length, new LoroText())
-    .getAttached()!;
+  const index = pos ?? parentList.length;
+  const obj = parentList.insertContainer(index, new LoroText()).getAttached()!;
+  childrenSpliced(mapping, parentList, index, 0, [obj.id]);
 
   const delta: Delta<string>[] = nodes.map((node) => ({
     insert: node.text!,
@@ -744,9 +844,11 @@ export function createLoroMap(
   node: Node,
   mapping: LoroNodeMapping,
 ): LoroMap {
+  const index = pos ?? parentList.length;
   const obj = parentList
-    .insertContainer(pos ?? parentList.length, new LoroMap())
+    .insertContainer(index, new LoroMap())
     .getAttached()! as LoroNode;
+  childrenSpliced(mapping, parentList, index, 0, [obj.id]);
 
   obj.set("nodeName", node.type.name);
 
@@ -780,6 +882,12 @@ export function updateLoroMap(
     // This container already equals this very node.
     return;
   }
+  // The children of a node that was completed for the schema are not those
+  // of its container: compare with what Loro has.
+  const known =
+    previous == null || Array.isArray(previous) || FILLED_NODES.has(previous)
+      ? undefined
+      : previous;
 
   if (!eqNodeName(obj, node)) {
     // The container stays, with its children, when the type of a block
@@ -789,13 +897,7 @@ export function updateLoroMap(
   }
 
   updateLoroMapAttributes(obj, node, mapping);
-  updateLoroMapChildren(
-    obj,
-    node,
-    mapping,
-    hint,
-    Array.isArray(previous) ? undefined : previous,
-  );
+  updateLoroMapChildren(obj, node, mapping, hint, known);
 }
 
 /**
@@ -1048,6 +1150,7 @@ function updateInlineChildren(
         }
       }
       loroChildren.delete(removed[j].index, count);
+      childrenSpliced(mapping, loroChildren, removed[j].index, count);
     }
     // The LoroTexts that were around the removed nodes now follow one another.
     const texts = oldGaps.slice(left, oldCount - right + 1).flat();
@@ -1236,153 +1339,260 @@ export function updateLoroMapChildren(
     }
   }
 
-  // What is left differs. Walk both sides together.
-  let loroLeft = left;
-  let nodeLeft = left;
-  const loroEnd = () => loroChildren.length - right;
-  const nodeEnd = () => nodeChildLength - right;
-  // Offset of `nodeChildren[nodeLeft]` in the content of `node`.
-  let offset = 0;
-  if (hint != null && hint.parent === node) {
-    for (let i = 0; i < left; i++) {
-      offset += sizeOfChild(nodeChildren[i]);
-    }
-  }
+  // What is left differs. Among it, the children that are still there but
+  // at another place keep their container: when a block is moved, its
+  // neighbours are not written again with one another's text, which would
+  // put what someone else is typing in one of them into the wrong block.
+  // Loro cannot move a container in a list, so the moved block itself is
+  // deleted and created again.
+  const loroStop = loroChildLength - right;
+  const nodeStop = nodeChildLength - right;
+  const kept: [number, number][] =
+    loroStop - left > 1 || nodeStop - left > 1
+      ? keptInOrder(left, loroStop, nodeStop, nodeChildren, (loroIndex) => {
+          if (known != null) {
+            return known.child(loroIndex);
+          }
+          const loroChild = loroChildren.get(loroIndex);
+          const mapped = isContainer(loroChild)
+            ? mapping.get(loroChild.id)
+            : undefined;
+          return Array.isArray(mapped) ? undefined : mapped;
+        })
+      : [];
 
-  while (loroLeft < loroEnd() && nodeLeft < nodeEnd()) {
-    const leftLoro = loroChildren.get(loroLeft);
-    const leftNode = nodeChildren[nodeLeft];
-
-    if (leftLoro instanceof LoroText) {
-      // Every LoroText up to the next node backs the same run of text.
-      const texts = [leftLoro];
-      while (loroLeft + texts.length < loroEnd()) {
-        const next = loroChildren.get(loroLeft + texts.length);
-        if (!(next instanceof LoroText)) {
-          break;
-        }
-        texts.push(next);
+  // Walk one stretch of both sides together: the children of Loro from
+  // `loroLeft` and those of the node from `nodeLeft`, leaving alone the last
+  // `loroRight` and `nodeRight` of each.
+  const walk = (
+    loroLeft: number,
+    nodeLeft: number,
+    loroRight: number,
+    nodeRight: number,
+  ): void => {
+    const loroEnd = () => loroChildren.length - loroRight;
+    const nodeEnd = () => nodeChildLength - nodeRight;
+    // Offset of `nodeChildren[nodeLeft]` in the content of `node`.
+    let offset = 0;
+    if (hint != null && hint.parent === node) {
+      for (let i = 0; i < nodeLeft; i++) {
+        offset += sizeOfChild(nodeChildren[i]);
       }
+    }
+
+    while (loroLeft < loroEnd() && nodeLeft < nodeEnd()) {
+      const leftLoro = loroChildren.get(loroLeft);
+      const leftNode = nodeChildren[nodeLeft];
+
+      if (leftLoro instanceof LoroText) {
+        // Every LoroText up to the next node backs the same run of text.
+        const texts = [leftLoro];
+        while (loroLeft + texts.length < loroEnd()) {
+          const next = loroChildren.get(loroLeft + texts.length);
+          if (!(next instanceof LoroText)) {
+            break;
+          }
+          texts.push(next);
+        }
+        if (Array.isArray(leftNode)) {
+          updateLoroTexts(
+            texts,
+            leftNode,
+            mapping,
+            hint != null && hint.parent === node ? hint.offset - offset : null,
+          );
+          offset += sizeOfChild(leftNode);
+          nodeLeft += 1;
+        } else {
+          // No text here in ProseMirror any more.
+          clearLoroTexts(texts, mapping);
+        }
+        loroLeft += texts.length;
+        continue;
+      }
+
       if (Array.isArray(leftNode)) {
-        updateLoroTexts(
-          texts,
-          leftNode,
-          mapping,
-          hint != null && hint.parent === node ? hint.offset - offset : null,
-        );
+        // Text where Loro has none yet.
+        createLoroText(loroChildren, loroLeft, leftNode, mapping);
         offset += sizeOfChild(leftNode);
+        loroLeft += 1;
+        nodeLeft += 1;
+        continue;
+      }
+
+      const rightLoro = loroChildren.get(loroEnd() - 1);
+      const rightNode = nodeChildren[nodeEnd() - 1];
+
+      let updateLeft =
+        leftLoro instanceof LoroMap && eqNodeName(leftLoro, leftNode);
+      let updateRight =
+        rightLoro instanceof LoroMap && eqNodeName(rightLoro, rightNode);
+
+      if (updateLeft && updateRight) {
+        // decide which which element to update
+        const leftEquality = computeChildEqualityFactor(
+          leftLoro as LoroNode,
+          leftNode as Node,
+          mapping,
+        );
+        const rightEquality = computeChildEqualityFactor(
+          rightLoro as LoroNode,
+          rightNode as Node,
+          mapping,
+        );
+
+        if (leftEquality.foundMappedChild && !rightEquality.foundMappedChild) {
+          updateRight = false;
+        } else if (
+          rightEquality.foundMappedChild &&
+          !leftEquality.foundMappedChild
+        ) {
+          updateLeft = false;
+        } else if (leftEquality.factor < rightEquality.factor) {
+          updateLeft = false;
+        } else {
+          updateRight = false;
+        }
+      }
+
+      if (updateLeft) {
+        updateLoroMap(leftLoro as LoroNode, leftNode, mapping, hint);
+        offset += leftNode.nodeSize;
+        loroLeft += 1;
+        nodeLeft += 1;
+      } else if (updateRight) {
+        updateLoroMap(rightLoro as LoroNode, rightNode as Node, mapping, hint);
+        loroRight += 1;
+        nodeRight += 1;
+      } else if (
+        leftLoro instanceof LoroMap &&
+        keepsContainerOnRename(leftLoro, leftNode)
+      ) {
+        // The same block, turned into another type.
+        updateLoroMap(leftLoro as LoroNode, leftNode, mapping, hint);
+        offset += leftNode.nodeSize;
+        loroLeft += 1;
         nodeLeft += 1;
       } else {
-        // No text here in ProseMirror any more.
-        clearLoroTexts(texts, mapping);
+        // recreate the element at left
+        if (isContainer(leftLoro)) {
+          mapping.delete(leftLoro.id);
+        }
+        loroChildren.delete(loroLeft, 1);
+        childrenSpliced(mapping, loroChildren, loroLeft, 1);
+        createLoroChild(loroChildren, loroLeft, leftNode, mapping);
+        offset += leftNode.nodeSize;
+        loroLeft += 1;
+        nodeLeft += 1;
       }
-      loroLeft += texts.length;
-      continue;
     }
 
-    if (Array.isArray(leftNode)) {
-      // Text where Loro has none yet.
-      createLoroText(loroChildren, loroLeft, leftNode, mapping);
-      offset += sizeOfChild(leftNode);
+    // What Loro still has and ProseMirror does not. A LoroText is emptied and
+    // kept, so that concurrent edits to the same LoroText are not lost with it.
+    while (loroLeft < loroEnd()) {
+      const child = loroChildren.get(loroLeft);
+      if (child instanceof LoroText) {
+        clearLoroTexts([child], mapping);
+        loroLeft += 1;
+        continue;
+      }
+      // Everything up to the next LoroText goes in one deletion.
+      let count = 0;
+      while (loroLeft + count < loroEnd()) {
+        const next = loroChildren.get(loroLeft + count);
+        if (next instanceof LoroText) {
+          break;
+        }
+        if (isContainer(next)) {
+          mapping.delete((next as LoroContainer).id);
+        }
+        count += 1;
+      }
+      loroChildren.delete(loroLeft, count);
+      childrenSpliced(mapping, loroChildren, loroLeft, count);
+    }
+
+    // What ProseMirror has and Loro does not yet.
+    for (; nodeLeft < nodeEnd(); nodeLeft++) {
+      createLoroChild(loroChildren, loroLeft, nodeChildren[nodeLeft], mapping);
       loroLeft += 1;
-      nodeLeft += 1;
-      continue;
     }
+  };
 
-    const rightLoro = loroChildren.get(loroEnd() - 1);
-    const rightNode = nodeChildren[nodeEnd() - 1];
+  // The stretches between the children that stay, from left to right. What
+  // is on the right of a stretch is counted from the end, which the changes
+  // made on its left do not move.
+  let nodeFrom = left;
+  let loroDone = loroChildLength - left;
+  for (const [loroIndex, nodeIndex] of kept) {
+    walk(
+      loroChildren.length - loroDone,
+      nodeFrom,
+      loroChildLength - loroIndex,
+      nodeChildLength - nodeIndex,
+    );
+    loroDone = loroChildLength - loroIndex - 1;
+    nodeFrom = nodeIndex + 1;
+  }
+  walk(loroChildren.length - loroDone, nodeFrom, right, right);
+}
 
-    let updateLeft =
-      leftLoro instanceof LoroMap && eqNodeName(leftLoro, leftNode);
-    let updateRight =
-      rightLoro instanceof LoroMap && eqNodeName(rightLoro, rightNode);
-
-    if (updateLeft && updateRight) {
-      // decide which which element to update
-      const leftEquality = computeChildEqualityFactor(
-        leftLoro as LoroNode,
-        leftNode as Node,
-        mapping,
-      );
-      const rightEquality = computeChildEqualityFactor(
-        rightLoro as LoroNode,
-        rightNode as Node,
-        mapping,
-      );
-
-      if (leftEquality.foundMappedChild && !rightEquality.foundMappedChild) {
-        updateRight = false;
-      } else if (
-        rightEquality.foundMappedChild &&
-        !leftEquality.foundMappedChild
-      ) {
-        updateLeft = false;
-      } else if (leftEquality.factor < rightEquality.factor) {
-        updateLeft = false;
+/**
+ * The children that a change left as they are but not where they were, as
+ * pairs of [index in Loro, index in the node], both increasing: the longest
+ * such series, so that as few containers as possible are created again.
+ */
+function keptInOrder(
+  from: number,
+  loroStop: number,
+  nodeStop: number,
+  nodeChildren: (Node | Node[])[],
+  nodeAt: (loroIndex: number) => Node | undefined,
+): [number, number][] {
+  const loroIndexOf = new Map<Node, number>();
+  for (let i = from; i < loroStop; i++) {
+    const known = nodeAt(i);
+    if (known != null) {
+      loroIndexOf.set(known, i);
+    }
+  }
+  if (loroIndexOf.size === 0) {
+    return [];
+  }
+  // Longest increasing subsequence of the Loro indices, in node order.
+  const pairs: [number, number][] = [];
+  for (let k = from; k < nodeStop; k++) {
+    const child = nodeChildren[k];
+    const loroIndex = Array.isArray(child) ? undefined : loroIndexOf.get(child);
+    if (loroIndex !== undefined) {
+      pairs.push([loroIndex, k]);
+    }
+  }
+  const tails: number[] = [];
+  const before: number[] = new Array(pairs.length).fill(-1);
+  pairs.forEach(([loroIndex], at) => {
+    let low = 0;
+    let high = tails.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (pairs[tails[middle]][0] < loroIndex) {
+        low = middle + 1;
       } else {
-        updateRight = false;
+        high = middle;
       }
     }
-
-    if (updateLeft) {
-      updateLoroMap(leftLoro as LoroNode, leftNode, mapping, hint);
-      offset += leftNode.nodeSize;
-      loroLeft += 1;
-      nodeLeft += 1;
-    } else if (updateRight) {
-      updateLoroMap(rightLoro as LoroNode, rightNode as Node, mapping, hint);
-      right += 1;
-    } else if (
-      leftLoro instanceof LoroMap &&
-      keepsContainerOnRename(leftLoro, leftNode)
-    ) {
-      // The same block, turned into another type.
-      updateLoroMap(leftLoro as LoroNode, leftNode, mapping, hint);
-      offset += leftNode.nodeSize;
-      loroLeft += 1;
-      nodeLeft += 1;
-    } else {
-      // recreate the element at left
-      if (isContainer(leftLoro)) {
-        mapping.delete(leftLoro.id);
-      }
-      loroChildren.delete(loroLeft, 1);
-      createLoroChild(loroChildren, loroLeft, leftNode, mapping);
-      offset += leftNode.nodeSize;
-      loroLeft += 1;
-      nodeLeft += 1;
-    }
+    before[at] = low > 0 ? tails[low - 1] : -1;
+    tails[low] = at;
+  });
+  const series: [number, number][] = [];
+  for (
+    let at = tails.length > 0 ? tails[tails.length - 1] : -1;
+    at >= 0;
+    at = before[at]
+  ) {
+    series.unshift(pairs[at]);
   }
-
-  // What Loro still has and ProseMirror does not. A LoroText is emptied and
-  // kept, so that concurrent edits to the same LoroText are not lost with it.
-  while (loroLeft < loroEnd()) {
-    const child = loroChildren.get(loroLeft);
-    if (child instanceof LoroText) {
-      clearLoroTexts([child], mapping);
-      loroLeft += 1;
-      continue;
-    }
-    // Everything up to the next LoroText goes in one deletion.
-    let count = 0;
-    while (loroLeft + count < loroEnd()) {
-      const next = loroChildren.get(loroLeft + count);
-      if (next instanceof LoroText) {
-        break;
-      }
-      if (isContainer(next)) {
-        mapping.delete((next as LoroContainer).id);
-      }
-      count += 1;
-    }
-    loroChildren.delete(loroLeft, count);
-  }
-
-  // What ProseMirror has and Loro does not yet.
-  for (; nodeLeft < nodeEnd(); nodeLeft++) {
-    createLoroChild(loroChildren, loroLeft, nodeChildren[nodeLeft], mapping);
-    loroLeft += 1;
-  }
+  return series;
 }
 
 export function clearChangedNodes(
@@ -1390,8 +1600,11 @@ export function clearChangedNodes(
   event: LoroEventBatch,
   mapping: LoroNodeMapping,
 ) {
+  const lists = CHILD_IDS.get(mapping);
   for (const e of event.events) {
     mapping.delete(e.target);
+    // A list of children that changed is read again.
+    lists?.delete(e.target);
     const obj = doc.getContainerById(e.target);
     if (obj == null) {
       continue;
@@ -1429,6 +1642,9 @@ export function adoptEditorNodes(
   }
   mapping.set(obj.id, node);
   WEAK_NODE_TO_LORO_CONTAINER_MAPPING.set(node, obj.id);
+  if (FILLED_NODES.has(built)) {
+    markFilled(node);
+  }
 
   const children = obj.get(CHILDREN_KEY);
   const nodeChildren = normalizeNodeContent(node);
