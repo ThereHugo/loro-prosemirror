@@ -25,6 +25,9 @@ type Entry = {
 };
 
 const ansi = /\u001b\[[0-9;]*m/g;
+const here = dirname(fileURLToPath(import.meta.url));
+/** The folder of the repository: left out of what is written. */
+const root = resolve(here, "../..");
 
 export default class TranscriptReporter implements Reporter {
   private readonly entries: Entry[] = [];
@@ -48,7 +51,10 @@ export default class TranscriptReporter implements Reporter {
       expected: test.expectedStatus,
       body: attached?.body?.toString("utf8") ?? "",
       errors: result.errors.map((error) =>
-        (error.message ?? String(error.value)).replace(ansi, ""),
+        (error.message ?? String(error.value))
+          .replace(ansi, "")
+          .split(root)
+          .join("."),
       ),
     });
   }
@@ -85,7 +91,6 @@ export default class TranscriptReporter implements Reporter {
       }
       out.push("");
     }
-    const here = dirname(fileURLToPath(import.meta.url));
     const target = resolve(
       here,
       "../../test-results",

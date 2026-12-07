@@ -291,8 +291,8 @@ export class Replica {
   /** Whether there was something to undo. */
   undo(): boolean {
     const done = undo(this.state, (tr) => this.dispatch(tr));
-    // The undo plugin restores the selection, and lets go of the editor, from
-    // timers.
+    // The command has finished when it returns. Timers are run for anything
+    // else that waits.
     vi.runAllTimers();
     return done;
   }

@@ -116,6 +116,15 @@ test.describe("one person marks a range while the other types", () => {
       await a.caret("quick |brown");
       // To the end of the paragraph, into the next one, to the end of "second".
       await a.press("Shift+ArrowRight", 9 + 1 + 6);
+      // Once in 1,044 runs Mod+b acted on a selection two arrow keys short.
+      // Not looked into: the editor learns of a selection made with the
+      // arrow keys a moment after the browser has made it, and a key handled
+      // before that would act on the selection as it was. Reading it here
+      // makes the test wait until the editor has it.
+      expect(await a.mine()).toEqual([
+        "one quick [brown fox",
+        "second] paragraph here",
+      ]);
       await b.caret("sec|ond");
       await a.press("Mod+b");
       await b.type("XY");
@@ -358,6 +367,85 @@ test.describe("a mark switched on at an empty caret, then typing", () => {
     },
   );
 
+  // What the other changes right at the caret, or around the caret's
+  // paragraph, replaces a range of the editor's document that starts at the
+  // caret or holds its paragraph. The caret has not left its text.
+  bothOrders(
+    "when the other deletes the character right after the caret",
+    async (open) => {
+      const room = await open(page(p("one quick brown fox"), p("second")));
+      const [a, b] = room.people;
+      await a.caret("quick| brown");
+      await room.sync();
+      await a.press("Mod+b");
+      await b.caret("quick| brown");
+      await b.press("Delete");
+      await room.deliver(b, a);
+      await a.type("X");
+      await room.agree("then", {
+        A: ["one quick<b:X>|brown fox", "second"],
+      });
+    },
+  );
+
+  bothOrders(
+    "when the other deletes the character right before the caret",
+    async (open) => {
+      const room = await open(page(p("one quick brown fox"), p("second")));
+      const [a, b] = room.people;
+      await a.caret("quick| brown");
+      await room.sync();
+      await a.press("Mod+b");
+      await b.caret("quick| brown");
+      await b.press("Backspace");
+      await room.deliver(b, a);
+      await a.type("X");
+      await room.agree("then", {
+        A: ["one quic<b:X>| brown fox", "second"],
+      });
+    },
+  );
+
+  bothOrders(
+    "when the other marks the word right after the caret",
+    async (open) => {
+      const room = await open(page(p("one quick brown fox"), p("second")));
+      const [a, b] = room.people;
+      await a.caret("quick |brown");
+      await room.sync();
+      await a.press("Mod+b");
+      await b.select("quick [brown] fox");
+      await b.press("Mod+i");
+      await room.deliver(b, a);
+      await a.type("X");
+      await room.agree("then", {
+        A: ["one quick <b:X>|<i:brown> fox", "second"],
+      });
+    },
+  );
+
+  bothOrders(
+    "when the other's typing in the paragraphs before and after arrives in one delivery",
+    async (open) => {
+      const room = await open(
+        page(p("first line"), p("one quick brown fox"), p("third line")),
+      );
+      const [a, b] = room.people;
+      await a.caret("quick| brown");
+      await room.sync();
+      await a.press("Mod+b");
+      await b.caret("first| line");
+      await b.type("B");
+      await b.caret("third| line");
+      await b.type("C");
+      await room.deliver(b, a);
+      await a.type("X");
+      await room.agree("then", {
+        A: ["firstB line", "one quick<b:X>| brown fox", "thirdC line"],
+      });
+    },
+  );
+
   // The mark was switched on for a place in a text. When that text is gone,
   // the mark is not carried to wherever the caret ends up.
   bothOrders(
@@ -549,6 +637,28 @@ test.describe("known limits", () => {
       await room.agree("then", {
         // Wanted: " fox" bold in the second paragraph.
         B: ["one quick <b:brown>", "| fox jumps"],
+      });
+    },
+  );
+
+  // The text after the cut is written again in a new block, and the caret
+  // goes there with it. The marks switched on at the caret are kept only
+  // while the caret stays in its block.
+  bothOrders(
+    "a mark switched on at the caret is dropped when the other presses Enter before it in the same paragraph",
+    async (open) => {
+      const room = await open(page(p(SENTENCE)));
+      const [a, b] = room.people;
+      await a.caret("brown| fox");
+      await room.sync();
+      await a.press("Mod+b");
+      await b.caret("one| quick");
+      await b.press("Enter");
+      await room.deliver(b, a);
+      await a.type("X");
+      await room.agree("then", {
+        // Wanted: "X" bold.
+        A: ["one", " quick brownX| fox jumps"],
       });
     },
   );

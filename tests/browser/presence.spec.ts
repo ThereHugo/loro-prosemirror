@@ -512,8 +512,10 @@ test.describe("a cursor is only ever drawn where its owner's caret is", () => {
     },
   );
 
-  // loro-crdt's store for cursors keeps, of two states sent in the same
-  // millisecond, the first. Keys that were waiting are handled within one.
+  // Typing sends no cursor state: a cursor is bound to the character after
+  // the caret, which is the same one before and after. So this does not show
+  // what happens to two states set in one millisecond. It shows that the
+  // cursor is still at the caret after keys handled with no timer in between.
   bothOrders("after letters typed in one burst", async (open) => {
     const room = await open(
       page(p("one quick brown fox"), p("second paragraph")),
@@ -527,6 +529,11 @@ test.describe("a cursor is only ever drawn where its owner's caret is", () => {
     });
   });
 
+  // loro-crdt's store for cursors keeps, of two states set in the same
+  // millisecond, the first. This undo sets the selection twice with no pause,
+  // which is not always within one millisecond: without the rule of one
+  // state per millisecond this test fails in about half of its runs.
+  // `tests/cursor-store.test.ts` chooses the millisecond.
   bothOrders("after an undo that moves the caret twice", async (open) => {
     const room = await open(
       page(p("one quick brown fox"), p("second paragraph")),

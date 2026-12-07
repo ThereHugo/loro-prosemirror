@@ -706,6 +706,43 @@ test.describe("the caret after a redo", () => {
     });
   });
 
+  // The document after the redo is the same whichever of the two empty
+  // paragraphs is the new one. The caret is no longer there to tell: the Loro
+  // event of the redo says which block it added.
+  test("of an Enter before an empty paragraph, when the caret was put elsewhere after the undo: in the new paragraph", async ({
+    open,
+  }) => {
+    const room = await open(page(p("one quick brown fox"), p(""), p("third")));
+    const [a] = room.people;
+    await a.caret("brown fox|");
+    await a.press("Enter");
+    await a.press("Mod+z");
+    await a.caret("one| quick");
+    await a.press("Mod+Shift+z");
+    await room.agree("Enter, Mod+z, a click elsewhere, Mod+Shift+z", {
+      A: ["one quick brown fox", "|", "", "third"],
+    });
+  });
+
+  // An Enter at the start of "second" writes the same to Loro as an Enter at
+  // the end of the paragraph before it: one empty paragraph between the two.
+  // Only the caret told them apart. Without it the caret goes into the
+  // paragraph the redo added, not to the start of "second" where it was.
+  test("of an Enter at the start of a paragraph, when the caret was put elsewhere after the undo: in the new paragraph", async ({
+    open,
+  }) => {
+    const room = await open(page(p("one quick brown fox"), p("second"), p("")));
+    const [a] = room.people;
+    await a.caret("|second");
+    await a.press("Enter");
+    await a.press("Mod+z");
+    await a.caret("one| quick");
+    await a.press("Mod+Shift+z");
+    await room.agree("Enter, Mod+z, a click elsewhere, Mod+Shift+z", {
+      A: ["one quick brown fox", "|", "second", ""],
+    });
+  });
+
   test("of letters typed among the same letters, when the caret was put elsewhere after the undo", async ({
     open,
   }) => {

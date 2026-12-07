@@ -23,7 +23,7 @@ import {
   settle,
   team,
 } from "./replica";
-import { loroSyncPluginKey } from "../src";
+import { loroSyncPluginKey, loroUndoPluginKey } from "../src";
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -1016,6 +1016,59 @@ describe("undo", () => {
     expect(a.undo()).toBe(true);
     expect(a.text).toBe("bbbabc");
     expect(a.state.selection.head).toBe(1 + 4);
+  });
+});
+
+// The `undo` and `redo` commands finish their work before they return. An
+// application that calls the undo manager itself gets less: when the change
+// arrives the plugin cannot tell a redo from an undo, and the selection is
+// put back from a timer.
+describe("known limits: the undo manager called without the commands", () => {
+  const manager = (replica: Replica) =>
+    loroUndoPluginKey.getState(replica.state)!.undoManager;
+  const typed = (): Replica => {
+    const a = new Replica("a", 11n);
+    a.fill(p("one quick brown fox"), p("second paragraph"));
+    vi.advanceTimersByTime(2000);
+    a.caretAt(1 + 9);
+    vi.advanceTimersByTime(2000);
+    a.type("AAA");
+    vi.advanceTimersByTime(2000);
+    return a;
+  };
+
+  it("with the commands, a redo puts the caret after what it brings back", () => {
+    const a = typed();
+    expect(a.undo()).toBe(true);
+    expect(a.state.selection.head).toBe(1 + 9);
+    expect(a.redo()).toBe(true);
+    expect(a.text).toBe("one quickAAA brown fox\nsecond paragraph");
+    expect(a.state.selection.head).toBe(1 + 12);
+  });
+
+  it("leaves the caret before what a redo brings back", () => {
+    const a = typed();
+    expect(manager(a).undo()).toBe(true);
+    vi.runAllTimers();
+    expect(a.state.selection.head).toBe(1 + 9);
+    expect(manager(a).redo()).toBe(true);
+    vi.runAllTimers();
+    expect(a.text).toBe("one quickAAA brown fox\nsecond paragraph");
+    // Wanted: 1 + 12, after "AAA".
+    expect(a.state.selection.head).toBe(1 + 9);
+    a.check("after the redo");
+  });
+
+  it("types a key that follows an undo at once where the caret was before the undo", () => {
+    const a = typed();
+    a.caretAt(1 + 1);
+    vi.advanceTimersByTime(2000);
+    expect(manager(a).undo()).toBe(true);
+    a.type("x");
+    vi.runAllTimers();
+    // Wanted: "one quickx brown fox", the key typed where the undone text was.
+    expect(a.text).toBe("oxne quick brown fox\nsecond paragraph");
+    a.check("after the key");
   });
 });
 
