@@ -110,6 +110,13 @@ export class Replica {
   readonly outbox = new Map<Replica, Uint8Array[]>();
   /** How many times an untouched block was checked to have kept its container. */
   kept = 0;
+  /**
+   * The block being moved. Loro cannot move a container in a list, so one
+   * block gets a new one: the moved block, or its neighbour when the two
+   * only changed places. And a block with the very content of the moved one
+   * may take its container: nobody can tell the two apart.
+   */
+  private moving: Node | null = null;
 
   /**
    * `peer` is the Loro peer id. Loro orders what two people insert at one
@@ -181,17 +188,24 @@ export class Replica {
       before.set(block, had[index] ?? ""),
     );
     const has = this.containers();
+    let allowed = this.moving ? 1 : 0;
     this.view.state.doc.forEach((block, _offset, index) => {
       const was = before.get(block);
       if (was === undefined) {
         return;
       }
-      this.kept++;
       if (has[index] !== was) {
+        if (this.moving?.eq(block) && block !== this.moving) {
+          return;
+        }
+        if (allowed-- > 0) {
+          return;
+        }
         throw new Error(
           `${this.name}: block ${index} ("${block.textContent}") was not touched but its container changed`,
         );
       }
+      this.kept++;
     });
   }
 
@@ -247,6 +261,31 @@ export class Replica {
     this.dispatch(
       this.state.tr.replaceWith(0, this.state.doc.content.size, blocks),
     );
+  }
+
+  /**
+   * Move a top-level block, as the same node, to index `to` of the page
+   * without it.
+   */
+  move(from: number, to: number): void {
+    const { doc } = this.state;
+    const block = doc.child(from);
+    let pos = 0;
+    for (let i = 0; i < from; i++) {
+      pos += doc.child(i).nodeSize;
+    }
+    const tr = this.state.tr.delete(pos, pos + block.nodeSize);
+    let at = 0;
+    for (let i = 0; i < to; i++) {
+      at += tr.doc.child(i).nodeSize;
+    }
+    tr.insert(at, block);
+    this.moving = block;
+    try {
+      this.dispatch(tr);
+    } finally {
+      this.moving = null;
+    }
   }
 
   /** Whether there was something to undo. */
