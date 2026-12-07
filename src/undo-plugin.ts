@@ -37,6 +37,7 @@ export const LoroUndoPlugin = (props: LoroUndoPluginProps): Plugin => {
           canRedo: undoManager.canRedo(),
           isUndoing: { current: false },
           isRedoing: { current: false },
+          afterUndo: { current: null },
         };
       },
       apply: (tr, state, oldEditorState, _newEditorState) => {
@@ -138,9 +139,17 @@ export const LoroUndoPlugin = (props: LoroUndoPluginProps): Plugin => {
         if (anchor == null) {
           return;
         }
-        setTimeout(() => {
-          syncCursorsToPmSelection(view, anchor, focus);
-        }, 0);
+        // The selection cannot be set from inside the undo manager's call.
+        const restore = () => syncCursorsToPmSelection(view, anchor, focus);
+        const undoState = loroUndoPluginKey.getState(view.state);
+        if (undoState?.isUndoing.current) {
+          // The `undo` or `redo` command is running: it sets the selection
+          // as soon as the undo manager returns.
+          undoState.afterUndo.current = restore;
+        } else {
+          // The undo manager was called directly.
+          setTimeout(restore, 0);
+        }
       });
       return {
         destroy: () => {
@@ -172,11 +181,7 @@ export const undo: Command = (state, dispatch): boolean => {
     return undoState.undoManager.canUndo();
   }
 
-  undoState.isUndoing.current = true;
-  setTimeout(() => {
-    undoState.isUndoing.current = false;
-  }, 0);
-  return undoState.undoManager.undo();
+  return run(undoState, "undo");
 };
 
 export const redo: Command = (state, dispatch): boolean => {
@@ -189,15 +194,32 @@ export const redo: Command = (state, dispatch): boolean => {
     return undoState.undoManager.canRedo();
   }
 
-  undoState.isUndoing.current = true;
-  setTimeout(() => {
-    undoState.isUndoing.current = false;
-  }, 0);
-  // The editor is brought to the redone document before `redo` returns.
-  undoState.isRedoing.current = true;
-  try {
-    return undoState.undoManager.redo();
-  } finally {
-    undoState.isRedoing.current = false;
-  }
+  return run(undoState, "redo");
 };
+
+/**
+ * Runs an undo or a redo and finishes it before returning.
+ *
+ * loro-crdt sends the change to the editor, and calls `onPop`, inside the
+ * call to its undo manager. Nothing is left for a timer to do: a key that was
+ * waiting while this ran is handled before any timer, and would be typed
+ * into an editor that still takes itself to be undoing, where it is not
+ * written to the Loro document, and before the selection is put back.
+ */
+function run(undoState: LoroUndoPluginState, what: "undo" | "redo"): boolean {
+  undoState.isUndoing.current = true;
+  undoState.isRedoing.current = what === "redo";
+  undoState.afterUndo.current = null;
+  try {
+    return what === "redo"
+      ? undoState.undoManager.redo()
+      : undoState.undoManager.undo();
+  } finally {
+    undoState.isUndoing.current = false;
+    undoState.isRedoing.current = false;
+    // Set by `onPop`, inside the call above.
+    const restore = undoState.afterUndo.current as (() => void) | null;
+    undoState.afterUndo.current = null;
+    restore?.();
+  }
+}
