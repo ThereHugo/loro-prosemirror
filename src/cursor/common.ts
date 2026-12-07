@@ -149,20 +149,34 @@ export const createCursorPlugin = (
         }
       };
 
+      // loro-crdt's ephemeral store orders the states of a peer by the
+      // millisecond they were set in, and of two set in the same one a
+      // receiver keeps the first. So this editor sets at most one state per
+      // millisecond, and comes back for the latest when it had to wait.
+      let wroteAt = 0;
+      let later: ReturnType<typeof setTimeout> | undefined;
+      const setLocal = (state: CursorPresenceState): void => {
+        store.setLocal(state);
+        wroteAt = Date.now();
+      };
+
       const updateCursorInfo = () => {
         // This will be called whenever the view is updated
         // We may need to optimize it
+        if (view.isDestroyed) {
+          return;
+        }
         const loroState = loroSyncPluginKey.getState(view.state);
         const current = store.getLocal();
         if (loroState?.doc == null) {
           return;
         }
 
-        const pmRootNode = view.state.doc;
+        let next: CursorPresenceState | null = null;
         if (view.hasFocus()) {
           const selection = getSelection(view.state);
           const { anchor, focus } = convertPmSelectionToCursors(
-            pmRootNode,
+            view.state.doc,
             selection,
             loroState,
           );
@@ -171,16 +185,22 @@ export const createCursorPlugin = (
             !cursorEq(current.anchor, anchor) ||
             !cursorEq(current.focus, focus)
           ) {
-            store.setLocal({
-              user: options.user,
-              anchor,
-              focus,
-            });
-          } else {
+            next = { user: options.user, anchor, focus };
           }
         } else if (current?.focus != null) {
-          store.setLocal({});
+          next = {};
         }
+        if (next == null) {
+          return;
+        }
+        if (Date.now() <= wroteAt) {
+          later ??= setTimeout(() => {
+            later = undefined;
+            updateCursorInfo();
+          }, 1);
+          return;
+        }
+        setLocal(next);
       };
 
       // Listen to presence store changes
@@ -194,6 +214,7 @@ export const createCursorPlugin = (
           view.dom.removeEventListener("focusin", updateCursorInfo);
           view.dom.removeEventListener("focusout", updateCursorInfo);
           unsubscribe();
+          clearTimeout(later);
           store.setLocal({});
         },
       };
