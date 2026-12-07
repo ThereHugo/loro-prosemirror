@@ -139,7 +139,8 @@ export const LoroUndoPlugin = (props: LoroUndoPluginProps): Plugin => {
         if (anchor == null) {
           return;
         }
-        // The selection cannot be set from inside the undo manager's call.
+        // Not from inside the undo manager's call: `onPush` runs right after
+        // this one and reads the selection for the step it keeps.
         const restore = () => syncCursorsToPmSelection(view, anchor, focus);
         const undoState = loroUndoPluginKey.getState(view.state);
         if (undoState?.isUndoing.current) {
