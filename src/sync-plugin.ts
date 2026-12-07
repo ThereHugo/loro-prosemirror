@@ -521,7 +521,9 @@ function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
       );
       const end = typed
         ? typed.pos
-        : endOfChange(editorState.doc, tr.doc, editorState.selection.head);
+        : endOfChange(editorState.doc, tr.doc, editorState.selection.head, () =>
+            endOfAddedBlocks(event, state.doc as LoroDocType, mapping, root.id),
+          );
       if (end != null && end >= 0 && end <= tr.doc.content.size) {
         tr.setSelection(Selection.near(tr.doc.resolve(end), -1));
       }
@@ -602,6 +604,43 @@ function endOfTextChange(
 }
 
 /**
+ * The end of the last block a redo added, as its event tells: a position
+ * between blocks, or at the end of the block when it is the last of its
+ * parent. Null when it added none.
+ */
+function endOfAddedBlocks(
+  event: LoroEventBatch,
+  doc: LoroDocType,
+  mapping: LoroNodeMapping,
+  rootId: ContainerID,
+): number | null {
+  let end: number | null = null;
+  for (const { target, diff } of event.events) {
+    if (diff.type !== "list") {
+      continue;
+    }
+    let index = 0;
+    let last: number | null = null;
+    for (const change of diff.diff) {
+      if (change.retain != null) {
+        index += change.retain;
+      } else if (change.insert != null) {
+        index += change.insert.length;
+        last = index;
+      }
+    }
+    if (last == null) {
+      continue;
+    }
+    const pos = positionInContainer(target, last, doc, mapping, rootId);
+    if (pos != null) {
+      end = Math.max(end ?? 0, pos);
+    }
+  }
+  return end;
+}
+
+/**
  * Where the caret belongs after a redo: at the end of what the redo changed,
  * as a position in `after`. Null when it changed no text, only marks or the
  * way the blocks are nested: the selection then stays on its text.
@@ -610,9 +649,15 @@ function endOfTextChange(
  * read in more than one way: an "a" added to "aa" is the same document
  * whichever "a" is the new one, and so is an empty paragraph added before or
  * after a boundary between blocks. The reading that starts or ends at the
- * caret is the one that happened there.
+ * caret is the one that happened there. When the caret is somewhere else,
+ * `added` is asked for the end of the blocks the redo added.
  */
-function endOfChange(before: Node, after: Node, caret: number): number | null {
+function endOfChange(
+  before: Node,
+  after: Node,
+  caret: number,
+  added: () => number | null,
+): number | null {
   const start = before.content.findDiffStart(after.content);
   const end = before.content.findDiffEnd(after.content);
   if (start == null || end == null) {
@@ -634,11 +679,11 @@ function endOfChange(before: Node, after: Node, caret: number): number | null {
     return null;
   }
   for (const slide of [was - caret, start - caret]) {
-    if (slide > 0 && slide <= overlap) {
+    if (slide >= 0 && slide <= overlap) {
       return now - slide;
     }
   }
-  return now;
+  return overlap > 0 ? added() ?? now : now;
 }
 
 /**
