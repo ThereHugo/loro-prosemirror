@@ -1,0 +1,75 @@
+# Browser tests: two people on one document
+
+These tests run the plugins under a real ProseMirror editor in a real browser,
+with two people on one document. They cover marks, lists, undo and redo from
+the keyboard, and the cursor of the other person.
+
+```bash
+pnpm test:browser
+```
+
+The first time, download the browser with `pnpm exec playwright install chromium`,
+or point `PLAYWRIGHT_CHROMIUM_PATH` at a Chromium you already have.
+
+## How they work
+
+- Each person has a browser page of their own, with one editor in it
+  (`page/main.ts`). The page is served by Vite from the sources in `src/`.
+- Everything a person does goes through the keyboard and the mouse: a click
+  to put the caret, Shift and the arrow keys to select, keys to type and to
+  run commands (`Mod+b`, `Enter`, `Tab`, `Mod+z` and so on).
+- The test carries the Loro updates and the cursor updates from one page to
+  the other. So it decides who has seen what: two people can act at the same
+  moment, and an update can arrive late, twice, or before another.
+- Nothing is mocked. The editor, the Loro document, the undo manager and the
+  cursor store are the real ones.
+
+`people.ts` holds the helpers. `Room.agree` delivers everything, then checks
+what each person sees and that nothing is wrong in general: the screen shows
+what the editor holds, the editor holds what its Loro document holds, the
+browser's selection is the editor's, nothing was logged as an error, both
+people see the same document, and each cursor is drawn where its owner's
+caret is.
+
+Loro orders what two people do at the same place by their peer ids. A test
+written with `bothOrders` runs twice, once with each person having the lower
+id.
+
+## Reading a test
+
+What a person sees is written one line per textblock:
+
+| Written      | Means                                                  |
+| ------------ | ------------------------------------------------------ |
+| `- text`     | a list item; two more spaces for each level            |
+| `<b:text>`   | bold; `<i:` italic, `<a:` link, `<bi:` bold and italic |
+| `\|`         | the person's own caret                                 |
+| `[` and `]`  | the person's own selection                             |
+| `{A}`        | the cursor of A, as drawn in this editor               |
+| `{A[` … `]}` | the selection of A, as drawn in this editor            |
+
+Each run writes `test-results/browser-transcript.txt`: every test with what
+each person did and saw, step by step.
+
+## Known limits
+
+The groups named `known limits` state outcomes that are not wanted and that
+the library does not fix today. Each test names the outcome that is wanted.
+They all come from one cause: a block that is split, joined, indented,
+outdented or put into a list is deleted from the Loro document and written
+again, so what someone else does to the old block at the same moment has
+nowhere to go, and an undo of the change deletes the new block with what
+others have typed in it since.
+
+## Other sources
+
+`LORO_PROSEMIRROR_SRC` runs the same tests on another copy of the library's
+sources, for comparison:
+
+```bash
+git archive v0.4.4 src | tar -x -C /tmp/upstream
+LORO_PROSEMIRROR_SRC=/tmp/upstream/src BROWSER_TEST_PORT=5198 pnpm test:browser
+```
+
+`BROWSER_TEST_PORT` (default 5199) is the port of the page, and
+`BROWSER_TRANSCRIPT` the name of the transcript file.

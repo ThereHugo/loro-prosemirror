@@ -326,6 +326,39 @@ test.describe("a mark switched on at an empty caret, then typing", () => {
   );
 
   bothOrders(
+    "when the other's typing in the same paragraph arrives before the first character",
+    async (open) => {
+      const room = await open(page(p(SENTENCE)));
+      const [a, b] = room.people;
+      await a.caret("quick |brown");
+      await b.caret("one| quick");
+      await a.press("Mod+b");
+      await b.type("!");
+      await room.deliver(b, a);
+      await a.type("BOLD");
+      await room.agree("then", {
+        A: "one! quick <b:BOLD>|brown fox jumps",
+      });
+    },
+  );
+
+  bothOrders(
+    "when only the other's cursor arrives before the first character",
+    async (open) => {
+      const room = await open(page(p(SENTENCE)));
+      const [a, b] = room.people;
+      await a.caret("quick |brown");
+      await a.press("Mod+b");
+      await b.caret("one| quick");
+      await room.deliver(b, a);
+      await a.type("BOLD");
+      await room.agree("then", {
+        A: "one quick <b:BOLD>|brown fox jumps",
+      });
+    },
+  );
+
+  bothOrders(
     "switched off at the end of bold text, when a change by the other arrives before the first character",
     async (open) => {
       const room = await open(

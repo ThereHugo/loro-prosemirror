@@ -4,7 +4,7 @@
 // Every test also checks what `Room.look` checks: screen, Loro document,
 // selection, logged errors, the same document for both, and each person's
 // cursor drawn where their caret is.
-import { bold, bothOrders, expect, p, page, test, ul } from "./people";
+import { bold, bothOrders, expect, li, p, page, test, ul } from "./people";
 
 const TWO = () => page(p("one quick brown fox"), p("second paragraph"));
 const LIST = () =>
@@ -511,6 +511,173 @@ test.describe("redo after someone else's change", () => {
   );
 });
 
+// After a redo the caret is at the end of what the redo brought back.
+test.describe("the caret after a redo", () => {
+  test("of an Enter at the end of a paragraph: in the new paragraph", async ({
+    open,
+  }) => {
+    const room = await open(TWO());
+    const [a] = room.people;
+    await a.caret("brown fox|");
+    await a.press("Enter");
+    await a.press("Mod+z");
+    await room.agree("Enter, Mod+z", {
+      A: ["one quick brown fox|", "second paragraph"],
+    });
+    await a.press("Mod+Shift+z");
+    await room.agree("Mod+Shift+z", {
+      A: ["one quick brown fox", "|", "second paragraph"],
+    });
+  });
+
+  test("of an Enter at the start of a paragraph: at the start of its text", async ({
+    open,
+  }) => {
+    const room = await open(TWO());
+    const [a] = room.people;
+    await a.caret("|second paragraph");
+    await a.press("Enter");
+    await a.press("Mod+z");
+    await room.agree("Enter, Mod+z", {
+      A: ["one quick brown fox", "|second paragraph"],
+    });
+    await a.press("Mod+Shift+z");
+    await room.agree("Mod+Shift+z", {
+      A: ["one quick brown fox", "", "|second paragraph"],
+    });
+  });
+
+  test("of letters typed among the same letters", async ({ open }) => {
+    const room = await open(page(p("xaaaay")));
+    const [a] = room.people;
+    await a.caret("xa|aaay");
+    await a.type("aa");
+    await a.press("Mod+z");
+    await room.agree("typed, Mod+z", { A: "xa|aaay" });
+    await a.press("Mod+Shift+z");
+    await room.agree("Mod+Shift+z", { A: "xaaa|aaay" });
+  });
+
+  test("of a Backspace over a word: where the word was", async ({ open }) => {
+    const room = await open(TWO());
+    const [a] = room.people;
+    await a.select("quick [brown ]fox");
+    await a.press("Backspace");
+    await a.press("Mod+z");
+    await room.agree("deleted, Mod+z", {
+      A: ["one quick [brown ]fox", "second paragraph"],
+    });
+    await a.press("Mod+Shift+z");
+    await room.agree("Mod+Shift+z", {
+      A: ["one quick |fox", "second paragraph"],
+    });
+  });
+
+  test("of typing over a selection: after what was typed", async ({ open }) => {
+    const room = await open(TWO());
+    const [a] = room.people;
+    await a.select("quick [brown] fox");
+    await a.type("red");
+    await a.press("Mod+z");
+    await room.agree("typed over, Mod+z", {
+      A: ["one quick [brown] fox", "second paragraph"],
+    });
+    await a.press("Mod+Shift+z");
+    await room.agree("Mod+Shift+z", {
+      A: ["one quick red| fox", "second paragraph"],
+    });
+  });
+
+  test("of a Backspace that joins two paragraphs: where they were joined", async ({
+    open,
+  }) => {
+    const room = await open(TWO());
+    const [a] = room.people;
+    await a.caret("|second paragraph");
+    await a.press("Backspace");
+    await a.press("Mod+z");
+    await room.agree("joined, Mod+z", {
+      A: ["one quick brown fox", "|second paragraph"],
+    });
+    await a.press("Mod+Shift+z");
+    await room.agree("Mod+Shift+z", {
+      A: ["one quick brown fox|second paragraph"],
+    });
+  });
+
+  test("when the caret was put elsewhere after the undo: it comes to the redone text", async ({
+    open,
+  }) => {
+    const room = await open(TWO());
+    const [a] = room.people;
+    await a.caret("quick| brown");
+    await a.type("AAA");
+    await a.press("Mod+z");
+    await a.caret("second| paragraph");
+    await a.press("Mod+Shift+z");
+    await room.agree("typed, Mod+z, a click elsewhere, Mod+Shift+z", {
+      A: ["one quickAAA| brown fox", "second paragraph"],
+    });
+  });
+
+  test("of a mark, when the caret was put elsewhere after the undo: it stays there", async ({
+    open,
+  }) => {
+    const room = await open(TWO());
+    const [a] = room.people;
+    await a.select("quick [brown] fox");
+    await a.press("Mod+b");
+    await a.press("Mod+z");
+    await a.caret("second| paragraph");
+    await a.press("Mod+Shift+z");
+    await room.agree("bold, Mod+z, a click elsewhere, Mod+Shift+z", {
+      A: ["one quick <b:brown> fox", "second| paragraph"],
+    });
+  });
+
+  test("of an outdent: on its text", async ({ open }) => {
+    const room = await open(
+      page(p("intro"), ul("first item", li("second item", ul("nested one")))),
+    );
+    const [a] = room.people;
+    await a.caret("nested| one");
+    await a.press("Shift+Tab");
+    await room.agree("Shift+Tab", {
+      A: ["intro", "- first item", "- second item", "- nested| one"],
+    });
+    await a.press("Mod+z");
+    await room.agree("Mod+z", {
+      A: ["intro", "- first item", "- second item", "  - nested| one"],
+    });
+    await a.press("Mod+Shift+z");
+    await room.agree("Mod+Shift+z", {
+      A: ["intro", "- first item", "- second item", "- nested| one"],
+    });
+  });
+
+  test("twice in a row", async ({ open }) => {
+    const room = await open(TWO());
+    const [a] = room.people;
+    await a.caret("quick| brown");
+    await a.type("AAA");
+    await a.wait(1300);
+    await a.caret("second| paragraph");
+    await a.type("BBB");
+    await a.press("Mod+z", 2);
+    await room.agree("typed at two places, Mod+z twice", {
+      A: ["one quick| brown fox", "second paragraph"],
+    });
+    await a.press("Mod+Shift+z");
+    await room.agree("Mod+Shift+z", {
+      A: ["one quickAAA| brown fox", "second paragraph"],
+    });
+    await a.press("Mod+Shift+z");
+    await room.agree("Mod+Shift+z again", {
+      A: ["one quickAAA brown fox", "secondBBB| paragraph"],
+    });
+  });
+});
+
 test.describe("both undo at the same moment", () => {
   bothOrders("each their own typing at the same place", async (open, lower) => {
     const room = await open(TWO());
@@ -573,7 +740,9 @@ test.describe("known limits: undo of a change of structure takes the other's lat
       });
       await a.press("Mod+Shift+z");
       await room.agree("A has pressed Mod+Shift+z", {
-        A: ["one quick", "| brownBBB fox", "second paragraph"],
+        // The redo brings back what B typed too, and A's caret goes to the
+        // end of what came back. Wanted: "| brownBBB fox".
+        A: ["one quick", " brownBBB| fox", "second paragraph"],
         B: ["one quick", " brownBBB| fox", "second paragraph"],
       });
     },
@@ -648,10 +817,11 @@ test.describe("known limits: undo of a change of structure takes the other's lat
       });
       await a.press("Mod+Shift+z");
       await room.agree("A has pressed Mod+Shift+z", {
+        // As above. Wanted: "  |secBBBond item".
         A: [
           "intro",
           "- first item",
-          "  |secBBBond item",
+          "  secBBB|ond item",
           "- third item",
           "outro",
         ],
