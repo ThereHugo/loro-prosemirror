@@ -1,0 +1,996 @@
+// Several people editing one document at the same moment, through the real
+// plugins. What is asserted is what a person expects: their sentence stays in
+// one piece, their caret stays in their text, what they type is kept. That an
+// editor equals its Loro document and that everyone ends up with the same
+// document is checked too, but says nothing about whose text lands where.
+import { LoroDoc } from "loro-crdt";
+import type { Node } from "prosemirror-model";
+import {
+  type EditorState,
+  TextSelection,
+  type Transaction,
+} from "prosemirror-state";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import {
+  connect,
+  p,
+  pair,
+  random,
+  type Random,
+  Replica,
+  schema,
+  settle,
+  team,
+} from "./replica";
+import { loroSyncPluginKey } from "../src";
+
+beforeEach(() => {
+  vi.useFakeTimers();
+});
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+const WORDS = ["a", "b", "aa", "the ", "x", " ", "é", "🙂", "👍🏽", "aaa", "ab"];
+
+type Done = { kind: string; detail?: string };
+
+/** One random thing a person does in an editor. `kind` says what really happened. */
+const act = (replica: Replica, rng: Random): Done => {
+  const { state } = replica;
+  const { $head, $from, $to, empty } = state.selection;
+  const across = !empty && !$from.sameParent($to);
+  if (!empty && rng.below(3) === 0) {
+    // A mark on an inline node is not stored (see the limits at the end of
+    // this file): only over text.
+    let plain = true;
+    state.doc.nodesBetween($from.pos, $to.pos, (node) => {
+      plain = plain && (node.isText || !node.isInline);
+    });
+    if (!plain) {
+      return { kind: "nothing" };
+    }
+    const mark = rng.below(2) ? schema.marks.bold : schema.marks.italic;
+    const has = state.doc.rangeHasMark($from.pos, $to.pos, mark);
+    replica.dispatch(
+      has
+        ? state.tr.removeMark($from.pos, $to.pos, mark)
+        : state.tr.addMark($from.pos, $to.pos, mark.create()),
+    );
+    return { kind: has ? "remove a mark" : "add a mark", detail: mark.name };
+  }
+  const roll = rng.below(100);
+  if (roll < 38) {
+    const word = WORDS[rng.below(WORDS.length)] ?? "a";
+    replica.type(word);
+    const kind = empty
+      ? "type"
+      : across
+        ? "type over blocks"
+        : "type over a selection";
+    return { kind, detail: JSON.stringify(word) };
+  }
+  if (roll < 53) {
+    const all = replica.carets();
+    const pos = all[rng.below(all.length)] ?? 1;
+    const how = rng.below(6);
+    if (how < 4) {
+      // A selection inside one block (how 0) or to anywhere on the page.
+      const $pos = state.doc.resolve(pos);
+      const reach =
+        how === 0
+          ? all.filter((at) => at >= $pos.start() && at <= $pos.end())
+          : all;
+      const other = reach[rng.below(reach.length)] ?? pos;
+      replica.dispatch(
+        state.tr.setSelection(TextSelection.create(state.doc, pos, other)),
+      );
+      const { $from: a, $to: b } = replica.state.selection;
+      const kind =
+        pos === other
+          ? "caret"
+          : a.sameParent(b)
+            ? "select"
+            : "select over blocks";
+      return { kind, detail: `${pos}-${other}` };
+    }
+    replica.caretAt(pos);
+    return { kind: "caret", detail: String(pos) };
+  }
+  if (roll < 66) {
+    if (!empty) {
+      replica.dispatch(state.tr.deleteSelection());
+      return { kind: across ? "delete over blocks" : "delete selection" };
+    }
+    if ($head.parentOffset > 0) {
+      const before = $head.nodeBefore;
+      let size = 1;
+      if (before?.isText) {
+        const code = (before.text ?? "").charCodeAt(
+          (before.text ?? "").length - 1,
+        );
+        size = code >= 0xdc00 && code <= 0xdfff ? 2 : 1;
+      }
+      replica.dispatch(state.tr.delete($head.pos - size, $head.pos));
+      return { kind: "backspace" };
+    }
+    const boundary = $head.before();
+    const above = state.doc.resolve(boundary).nodeBefore;
+    if (boundary > 0 && above?.isTextblock && $head.parent.isTextblock) {
+      replica.dispatch(state.tr.join(boundary));
+      return { kind: "join" };
+    }
+    return { kind: "nothing" };
+  }
+  if (roll < 76) {
+    if (empty && $head.parent.isTextblock && $head.depth === 1) {
+      replica.dispatch(state.tr.split($head.pos));
+      return { kind: "enter" };
+    }
+    return { kind: "nothing" };
+  }
+  if (roll < 82) {
+    const kinds = [
+      { type: schema.nodes.paragraph, attrs: {} },
+      { type: schema.nodes.heading, attrs: { level: 1 + rng.below(3) } },
+      {
+        type: schema.nodes.callout,
+        attrs: { tone: rng.below(2) ? "tip" : "note" },
+      },
+    ];
+    const kind = kinds[rng.below(kinds.length)];
+    const same = $head.parent.type === kind.type;
+    replica.dispatch(
+      state.tr.setNodeMarkup($head.before(), kind.type, kind.attrs),
+    );
+    return {
+      kind: same ? "change attributes" : "turn into",
+      detail: kind.type.name,
+    };
+  }
+  if (roll < 86) {
+    if (state.doc.childCount > 1) {
+      replica.dispatch(state.tr.delete($head.before(), $head.after()));
+      return { kind: "delete block" };
+    }
+    return { kind: "nothing" };
+  }
+  if (roll < 89) {
+    // Without the marks at the caret: a mark on an inline node is not stored.
+    replica.dispatch(
+      state.tr.replaceSelectionWith(
+        schema.nodes.mention.create({ name: "m" }),
+        false,
+      ),
+    );
+    return {
+      kind: empty ? "insert an inline node" : "replace by an inline node",
+    };
+  }
+  // Loro says whether there was anything to undo or redo.
+  if (roll < 95) {
+    return { kind: replica.undo() ? "undo" : "nothing to undo" };
+  }
+  return { kind: replica.redo() ? "redo" : "nothing to redo" };
+};
+
+type Edit = (state: EditorState) => Transaction;
+
+describe("typing at the same place", () => {
+  // Two or three people type a sentence each at one place. Whatever the order
+  // in which keystrokes and deliveries interleave, each sentence stays whole.
+  const sentences = [
+    "ALICE-types-this-sentence.",
+    "bob-types-another-one.",
+    "Carol:third;sentence!",
+  ];
+  const places = [
+    { name: "at the end of a line", base: "Start. ", at: (len: number) => len },
+    { name: "in the middle of a line", base: "Start. End.", at: () => 7 },
+    { name: "at the start of a line", base: "End.", at: () => 0 },
+    { name: "in an empty block", base: "", at: () => 0 },
+  ];
+  describe.each(places)("typing $name", (place) => {
+    it("keeps each sentence in one piece, over 300 interleavings", () => {
+      for (let seed = 1; seed <= 300; seed++) {
+        const rng = random(seed);
+        const replicas = team(
+          sentences.map((_, i) => `r${i}`),
+          seed,
+        );
+        connect(replicas);
+        const first = replicas[0];
+        if (place.base) {
+          first.type(place.base);
+        }
+        settle(replicas);
+        for (const replica of replicas) {
+          replica.caretAt(1 + place.at(place.base.length));
+        }
+        const typed = sentences.map(() => 0);
+        while (typed.some((count, i) => count < sentences[i].length)) {
+          const i = rng.below(replicas.length);
+          const replica = replicas[i];
+          const sentence = sentences[i];
+          if (rng.below(3) > 0) {
+            const from = replicas[rng.below(replicas.length)];
+            if (from !== replica) {
+              replica.receive(from, 1 + rng.below(4));
+            }
+          } else if (typed[i] < sentence.length) {
+            replica.type(sentence[typed[i]]);
+            typed[i] += 1;
+          }
+          replica.check(`seed ${seed}`);
+        }
+        settle(replicas);
+        const text = first.text;
+        for (const replica of replicas) {
+          expect(replica.text, `seed ${seed}`).toBe(text);
+        }
+        for (const sentence of sentences) {
+          expect(text, `seed ${seed}: ${JSON.stringify(text)}`).toContain(
+            sentence,
+          );
+        }
+        expect(text.length, `seed ${seed}`).toBe(
+          place.base.length +
+            sentences.reduce((sum, sentence) => sum + sentence.length, 0),
+        );
+      }
+    }, 120_000);
+  });
+
+  it("keeps the caret after what its owner typed when someone else types before it", () => {
+    const [a, b] = pair();
+    a.type("one two");
+    settle([a, b]);
+    a.caretAt(1 + 7);
+    b.caretAt(1 + 0);
+    b.type("zero ");
+    a.receive(b, 99);
+    expect(a.state.selection.head).toBe(1 + 12);
+    a.type("!");
+    settle([a, b]);
+    expect(b.text).toBe("zero one two!");
+  });
+
+  it("keeps both texts when two people start typing in the same empty block", () => {
+    const [a, b] = pair();
+    a.type("aaa");
+    b.type("bbb");
+    settle([a, b]);
+    // Each created a LoroText of their own. Both stay.
+    expect(a.texts()).toEqual([2]);
+    a.type("A");
+    b.type("B");
+    settle([a, b]);
+    expect(a.texts()).toEqual([2]);
+    expect(a.text).toBe(b.text);
+    expect(a.text).toContain("aaaA");
+    expect(a.text).toContain("bbbB");
+    a.check("after both typed");
+    b.check("after both typed");
+  });
+
+  // loro-crdt gives no cursor for an offset inside a character that is two
+  // code units long. A caret after an emoji must still be bound to it.
+  it("keeps the caret after an emoji when someone else types at the same place", () => {
+    const [a, b] = pair();
+    a.type("hi 🙂");
+    settle([a, b]);
+    a.caretAt(1 + 5);
+    b.caretAt(1 + 5);
+    b.type("BBB");
+    a.receive(b, 99);
+    // What b typed is after a's caret, not before it.
+    expect(a.state.selection.head).toBe(1 + 5);
+    a.type("AAA");
+    settle([a, b]);
+    expect(a.text).toBe(b.text);
+    expect(a.text).toContain("AAA");
+    expect(a.text).toContain("BBB");
+    expect(a.text.startsWith("hi 🙂")).toBe(true);
+  });
+});
+
+// Text and inline nodes in one block. An inline node cuts the text of a block
+// into several LoroTexts.
+describe("inline nodes", () => {
+  const mention = () => schema.nodes.mention.create({ name: "m" });
+
+  it("leaves the text in its LoroText when an inline node is added before it", () => {
+    const [a, b] = pair();
+    a.type("aaa");
+    b.type("bbb");
+    settle([a, b]);
+    const texts = a.inside()[0].join("|");
+    a.dispatch(a.state.tr.insert(1, mention()));
+    b.caretAt(1 + 6);
+    b.type("!");
+    settle([a, b]);
+    expect(a.inside()[0].join("|")).toBe(`@|${texts}!`);
+    expect(a.text).toBe(b.text);
+    a.check("after the mention");
+  });
+
+  it("leaves the text in its LoroTexts when the inline node between them is removed", () => {
+    const [a, b] = pair();
+    a.fill(
+      schema.node("paragraph", null, [
+        schema.text("ab"),
+        mention(),
+        schema.text("cd"),
+      ]),
+    );
+    settle([a, b]);
+    expect(a.inside()).toEqual([["ab", "@", "cd"]]);
+    b.caretAt(1 + 5);
+    b.type("X");
+    a.dispatch(a.state.tr.delete(1 + 2, 1 + 3));
+    settle([a, b]);
+    // Two LoroTexts for one run of text now, each with what it had.
+    expect(a.inside()).toEqual([["ab", "cdX"]]);
+    expect(a.text).toBe("abcdX");
+    expect(b.text).toBe("abcdX");
+    // A caret between the two LoroTexts belongs to the first.
+    a.caretAt(1 + 2);
+    b.caretAt(1 + 2);
+    b.type("?");
+    a.receive(b, 99);
+    a.type("!");
+    settle([a, b]);
+    expect(b.text).toBe("ab!?cdX");
+    expect(b.inside()).toEqual([["ab!?", "cdX"]]);
+  });
+
+  it("keeps what one types after an inline node that the other changes", () => {
+    const [a, b] = pair();
+    a.fill(
+      schema.node("paragraph", null, [
+        schema.text("ab"),
+        mention(),
+        schema.text("cd"),
+      ]),
+    );
+    settle([a, b]);
+    b.caretAt(1 + 5);
+    b.type("X");
+    a.dispatch(a.state.tr.setNodeMarkup(1 + 2, undefined, { name: "other" }));
+    settle([a, b]);
+    expect(a.inside()).toEqual([["ab", "@", "cdX"]]);
+    expect(b.state.doc.firstChild?.child(1).attrs.name).toBe("other");
+  });
+});
+
+// Everything else a person does, by three people at once, with deliveries in
+// between. After every step each editor must show exactly what its Loro
+// document describes; at the end all three must show the same.
+describe("random sessions", () => {
+  it("stays equal to the Loro document and converges, over 300 sessions", () => {
+    const tally = new Map<string, number>();
+    let kept = 0;
+    for (let seed = 1; seed <= 300; seed++) {
+      const rng = random(seed * 7919);
+      const replicas = team(["a", "b", "c"], seed);
+      connect(replicas);
+      const log: string[] = [];
+      for (let step = 0; step < 120; step++) {
+        const replica = replicas[rng.below(replicas.length)];
+        let done: Done;
+        try {
+          if (rng.below(4) === 0) {
+            const from = replicas[rng.below(replicas.length)];
+            if (from === replica) {
+              continue;
+            }
+            const count = 1 + rng.below(6);
+            replica.receive(from, count);
+            done = { kind: "receive", detail: `${count} from ${from.name}` };
+          } else {
+            done = act(replica, rng);
+          }
+          log.push(`${replica.name}: ${done.kind} ${done.detail ?? ""}`);
+          tally.set(done.kind, (tally.get(done.kind) ?? 0) + 1);
+          replica.check(`seed ${seed} step ${step}`);
+        } catch (cause) {
+          throw new Error(
+            `seed ${seed} step ${step}, after:\n${log.slice(-12).join("\n")}\n${String(cause)}`,
+            { cause },
+          );
+        }
+      }
+      settle(replicas);
+      const first = replicas[0];
+      const shown: Node = first.state.doc;
+      for (const replica of replicas) {
+        replica.check(`seed ${seed} at the end`);
+        expect(
+          replica.state.doc.toJSON(),
+          `seed ${seed}: ${replica.name} differs`,
+        ).toEqual(shown.toJSON());
+        expect(
+          replica.doc.toJSON(),
+          `seed ${seed}: Loro documents differ`,
+        ).toEqual(first.doc.toJSON());
+        kept += replica.kept;
+      }
+    }
+    // Every kind of action really happened, counted by what it did.
+    console.info(
+      `TALLY ${JSON.stringify(Object.fromEntries([...tally].sort(([x], [y]) => x.localeCompare(y))))}`,
+    );
+    console.info(
+      `KEPT ${kept} untouched blocks checked to keep their container`,
+    );
+    for (const kind of [
+      "type",
+      "type over a selection",
+      "type over blocks",
+      "caret",
+      "select",
+      "select over blocks",
+      "delete selection",
+      "delete over blocks",
+      "backspace",
+      "join",
+      "enter",
+      "turn into",
+      "change attributes",
+      "delete block",
+      "insert an inline node",
+      "replace by an inline node",
+      "add a mark",
+      "remove a mark",
+      "undo",
+      "redo",
+    ]) {
+      expect(
+        tally.get(kind) ?? 0,
+        `too few "${kind}" in the sessions`,
+      ).toBeGreaterThan(30);
+    }
+  }, 240_000);
+});
+
+// Someone else changes the blocks around a caret. What should happen is what
+// a person expects: their caret stays in their text, their typing is kept.
+describe("while someone else changes the block", () => {
+  it("keeps what one types in a block that the other turns into a heading", () => {
+    const [a, b] = pair();
+    a.fill(p("hello world"));
+    settle([a, b]);
+    b.caretAt(1 + 5);
+    b.type(" there");
+    a.caretAt(1 + 3);
+    a.dispatch(a.state.tr.setNodeMarkup(0, schema.nodes.heading, { level: 2 }));
+    settle([a, b]);
+    for (const replica of [a, b]) {
+      expect(replica.state.doc.toJSON()).toEqual({
+        type: "doc",
+        content: [
+          {
+            type: "heading",
+            attrs: { level: 2 },
+            content: [{ type: "text", text: "hello there world" }],
+          },
+        ],
+      });
+    }
+  });
+
+  it("keeps one block when both change its type at the same moment", () => {
+    const [a, b] = pair();
+    a.fill(p("hello world"));
+    settle([a, b]);
+    a.dispatch(a.state.tr.setNodeMarkup(0, schema.nodes.heading, { level: 2 }));
+    b.dispatch(
+      b.state.tr.setNodeMarkup(0, schema.nodes.callout, { tone: "tip" }),
+    );
+    settle([a, b]);
+    expect(a.state.doc.childCount).toBe(1);
+    expect(a.text).toBe("hello world");
+    expect(b.state.doc.toJSON()).toEqual(a.state.doc.toJSON());
+    // One of the two types won, with attributes that fit it.
+    a.check("after both changed the type");
+  });
+
+  it("keeps the caret in place when the other turns the block into a heading", () => {
+    const [a, b] = pair();
+    a.fill(p("hello world"));
+    settle([a, b]);
+    a.caretAt(1 + 5);
+    b.caretAt(1 + 3);
+    b.dispatch(b.state.tr.setNodeMarkup(0, schema.nodes.heading, { level: 2 }));
+    a.receive(b, 99);
+    expect(a.state.doc.firstChild?.type.name).toBe("heading");
+    expect(a.state.selection.head).toBe(1 + 5);
+    a.type(",");
+    settle([a, b]);
+    expect(b.text).toBe("hello, world");
+  });
+
+  it("moves the caret with its text when the other presses Enter before it", () => {
+    const [a, b] = pair();
+    a.fill(p("one two three"));
+    settle([a, b]);
+    a.caretAt(1 + 9); // one two t|hree
+    b.caretAt(1 + 4);
+    b.dispatch(b.state.tr.split(1 + 4));
+    a.receive(b, 99);
+    expect(a.text).toBe("one \ntwo three");
+    a.type("!");
+    settle([a, b]);
+    expect(b.text).toBe("one \ntwo t!hree");
+  });
+
+  it("leaves the caret alone when the other presses Enter after it", () => {
+    const [a, b] = pair();
+    a.fill(p("one two three"));
+    settle([a, b]);
+    a.caretAt(1 + 2);
+    b.dispatch(b.state.tr.split(1 + 4));
+    a.receive(b, 99);
+    a.type("!");
+    settle([a, b]);
+    expect(b.text).toBe("on!e \ntwo three");
+  });
+
+  it.each([
+    { name: "inside the second block", at: 7 + 1 + 3, after: "firstsec!ond" },
+    {
+      name: "at the start of the second block",
+      at: 7 + 1,
+      after: "first!second",
+    },
+    { name: "at the end of the first block", at: 1 + 5, after: "first!second" },
+  ])(
+    "keeps the caret in its text when the other joins two blocks: $name",
+    ({ at, after }) => {
+      const [a, b] = pair();
+      a.fill(p("first"), p("second"));
+      settle([a, b]);
+      a.caretAt(at);
+      b.dispatch(b.state.tr.join(7));
+      a.receive(b, 99);
+      expect(a.text).toBe("firstsecond");
+      a.type("!");
+      settle([a, b]);
+      expect(b.text).toBe(after);
+    },
+  );
+
+  // After a remote change the editor's copy of the changed block is not the
+  // object that was built from Loro. If the block is then taken for a changed
+  // one, the next Enter above it writes the neighbour's text into its
+  // container.
+  it("keeps a block in its container when its owner presses Enter above it after receiving typing in it", () => {
+    const [a, b] = pair();
+    a.fill(p("Before."), p("Mine: "));
+    settle([a, b]);
+    b.caretAt(9 + 1 + 6);
+    b.type("abc");
+    a.receive(b, 99);
+    a.caretAt(1);
+    a.dispatch(a.state.tr.split(1));
+    b.type("def");
+    settle([a, b]);
+    expect(a.text).toBe("\nBefore.\nMine: abcdef");
+    expect(b.text).toBe("\nBefore.\nMine: abcdef");
+  });
+
+  it("keeps what one types in a block while the other presses Enter at its start", () => {
+    const [a, b] = pair();
+    a.fill(p("hello"));
+    settle([a, b]);
+    b.caretAt(1 + 5);
+    b.type(" world");
+    a.caretAt(1);
+    a.dispatch(a.state.tr.split(1));
+    settle([a, b]);
+    expect(a.text).toBe("\nhello world");
+    expect(b.text).toBe("\nhello world");
+  });
+
+  // Two blocks with the same content (two empty lines) must not be taken for
+  // one another.
+  it.each([
+    { name: "deletes", act: (a: Replica) => a.state.tr.delete(3, 5) },
+    {
+      name: "joins to the line above",
+      act: (a: Replica) => a.state.tr.join(3),
+    },
+  ])(
+    "keeps what one types on the second of two empty lines when the other $name the first",
+    ({ act }) => {
+      const [a, b] = pair();
+      a.fill(p("x"), p(""), p(""));
+      settle([a, b]);
+      b.caretAt(6);
+      b.type("typed-by-b");
+      a.dispatch(act(a));
+      settle([a, b]);
+      expect(a.text).toBe("x\ntyped-by-b");
+      expect(b.text).toBe("x\ntyped-by-b");
+    },
+  );
+
+  it("keeps two lines apart when one presses Enter above an empty line and types, and the other types on the empty line", () => {
+    const [a, b] = pair();
+    a.fill(p("abc"), p(""), p("end"));
+    settle([a, b]);
+    b.caretAt(6);
+    a.caretAt(4);
+    a.dispatch(a.state.tr.split(4));
+    a.type("typed-by-a");
+    b.type("typed-by-b");
+    settle([a, b]);
+    expect(a.text).toBe("abc\ntyped-by-a\ntyped-by-b\nend");
+    expect(b.text).toBe("abc\ntyped-by-a\ntyped-by-b\nend");
+  });
+
+  it.each([
+    {
+      name: "after it, in another block",
+      first: false,
+      after: "firstsec!ond\nB:other\nlast",
+    },
+    {
+      name: "before it, in the same block",
+      first: true,
+      after: "B:firstsec!ond\nother\nlast",
+    },
+  ])(
+    "keeps the caret in its text when a join and typing $name arrive together",
+    ({ first, after }) => {
+      const [a, b] = pair();
+      a.fill(p("first"), p("second"), p("other"), p("last"));
+      settle([a, b]);
+      a.caretAt(7 + 1 + 3); // sec|ond
+      if (first) {
+        b.caretAt(1);
+        b.type("B:");
+        b.dispatch(b.state.tr.join(9));
+      } else {
+        b.dispatch(b.state.tr.join(7));
+        b.caretAt(13 + 1);
+        b.type("B:");
+      }
+      a.receive(b, 99);
+      a.type("!");
+      settle([a, b]);
+      expect(a.text).toBe(after);
+      expect(b.text).toBe(after);
+    },
+  );
+
+  it("keeps a selection on its text when the other presses Enter inside it", () => {
+    const [a, b] = pair();
+    a.fill(p("one two three"));
+    settle([a, b]);
+    a.dispatch(
+      a.state.tr.setSelection(TextSelection.create(a.state.doc, 1 + 2, 1 + 9)),
+    );
+    b.dispatch(b.state.tr.split(1 + 4));
+    a.receive(b, 99);
+    const { from, to } = a.state.selection;
+    expect(a.state.doc.textBetween(from, to, "\n")).toBe("e \ntwo t");
+  });
+
+  it("keeps the caret in its text when someone types before it inside a list", () => {
+    const item = (text: string) => schema.node("listItem", null, [p(text)]);
+    const [a, b] = pair();
+    a.fill(
+      p("intro"),
+      schema.node("bulletList", null, [item("one"), item("two")]),
+    );
+    settle([a, b]);
+    // intro(7) + list open(1) + item one (1 + 5 + 1) + item open + p open
+    const start = 7 + 1 + 7 + 2;
+    a.caretAt(start + 3); // two|
+    b.caretAt(start);
+    b.type("number ");
+    a.receive(b, 99);
+    a.type("!");
+    settle([a, b]);
+    expect(b.text).toBe("intro\none\nnumber two!");
+    // Only the text changed in the editor: the list was not replaced.
+    a.check("after typing in a list");
+  });
+
+  it("keeps the caret after an inline node when someone types before the node", () => {
+    const [a, b] = pair();
+    a.fill(
+      schema.node("paragraph", null, [
+        schema.text("hi "),
+        schema.nodes.mention.create({ name: "m" }),
+        schema.text(" there"),
+      ]),
+    );
+    settle([a, b]);
+    a.caretAt(1 + 3 + 1 + 3); // hi @m th|ere
+    b.caretAt(1);
+    b.type(">> ");
+    a.receive(b, 99);
+    a.type("!");
+    settle([a, b]);
+    expect(b.state.doc.firstChild?.textBetween(0, 14, "", "@")).toBe(
+      ">> hi @ th!ere",
+    );
+  });
+
+  // Nothing is written to Loro while an undo is applied, and the nodes the
+  // editor then holds were once unknown to the binding: it lost the caret,
+  // and said so on the console at every undo.
+  it("still follows the caret after an undo, and reports no error", () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const [a, b] = pair();
+    a.type("one two");
+    settle([a, b]);
+    a.caretAt(1 + 7);
+    a.type(" three");
+    expect(a.undo()).toBe(true);
+    settle([a, b]);
+    expect(a.text).toBe("one two");
+    const remembered = loroSyncPluginKey.getState(a.state)?.localSelection;
+    expect(remembered?.anchor.cursor).toBeDefined();
+    b.caretAt(1);
+    b.type("zero ");
+    a.receive(b, 99);
+    expect(a.state.selection.head).toBe(1 + 12);
+    expect(errors).not.toHaveBeenCalled();
+    errors.mockRestore();
+  });
+});
+
+// One person types a sentence while two others type, change block types
+// anywhere, and press Enter in other blocks. The sentence stays whole.
+describe("a sentence among other changes", () => {
+  it("stays whole while others type, retype blocks and add blocks, over 300 interleavings", () => {
+    const sentence = "ALICE-types-this-sentence.";
+    let retyped = 0;
+    for (let seed = 1; seed <= 300; seed++) {
+      const rng = random(seed * 104729);
+      const replicas = team(["a", "b", "c"], seed);
+      connect(replicas);
+      const [a, ...others] = replicas;
+      a.fill(p("Before."), p("§ Mine: "), p("After."));
+      settle(replicas);
+      a.caretAt(a.state.doc.child(0).nodeSize + 1 + 8);
+      for (const other of others) {
+        other.caretAt(1);
+      }
+      let typed = 0;
+      while (typed < sentence.length) {
+        const roll = rng.below(10);
+        const other = others[rng.below(others.length)];
+        if (roll < 3) {
+          a.type(sentence[typed++]);
+        } else if (roll < 6) {
+          const to = replicas[rng.below(replicas.length)];
+          const from = replicas[rng.below(replicas.length)];
+          if (to !== from) {
+            to.receive(from, 1 + rng.below(4));
+          }
+        } else if (roll < 8) {
+          // Anywhere, and in a's block between its mark and its colon: before
+          // the sentence, not inside it.
+          const all = other.carets().filter((at) => {
+            const $at = other.state.doc.resolve(at);
+            const line = $at.parent.textContent;
+            if (!line.startsWith("§")) {
+              return true;
+            }
+            return (
+              $at.parentOffset > 0 && $at.parentOffset <= line.indexOf(":")
+            );
+          });
+          other.caretAt(all[rng.below(all.length)] ?? 1);
+          other.type(WORDS[rng.below(WORDS.length)] ?? "a");
+        } else if (roll < 9) {
+          const { $head } = other.state.selection;
+          const kind = rng.below(2)
+            ? schema.nodes.heading
+            : schema.nodes.callout;
+          if (
+            $head.parent.textContent.startsWith("§") &&
+            $head.parent.type !== kind
+          ) {
+            retyped++;
+          }
+          other.dispatch(other.state.tr.setNodeMarkup($head.before(), kind));
+        } else {
+          const { $head } = other.state.selection;
+          if (!$head.parent.textContent.startsWith("§")) {
+            other.dispatch(other.state.tr.split($head.pos));
+          }
+        }
+        for (const replica of replicas) {
+          replica.check(`seed ${seed}`);
+        }
+      }
+      settle(replicas);
+      for (const replica of replicas) {
+        expect(replica.text, `seed ${seed}`).toBe(a.text);
+        const mine = replica.text
+          .split("\n")
+          .filter((line) => line.startsWith("§"));
+        expect(
+          mine.length,
+          `seed ${seed}: ${JSON.stringify(replica.text)}`,
+        ).toBe(1);
+        expect(
+          mine[0],
+          `seed ${seed}: ${JSON.stringify(replica.text)}`,
+        ).toContain(sentence);
+      }
+    }
+    // The others really did change the type of the block being typed in, as
+    // each of them saw the page at that moment.
+    console.info(
+      `RETYPED ${retyped} changes of the typist's block to another type, over 300 runs`,
+    );
+    expect(retyped).toBeGreaterThan(100);
+  }, 240_000);
+});
+
+// Limits. A block is one Loro container and Loro has no way to move text from
+// one container to another, so a join or an Enter is written as "delete here,
+// insert there". What someone else typed at the same moment into the text
+// that was deleted stays where it was typed, or goes with its block.
+describe("known limits", () => {
+  const both = (base: Node[], aEdit: Edit, bEdit: Edit): string => {
+    const [a, b] = pair();
+    a.fill(...base);
+    settle([a, b]);
+    b.dispatch(bEdit(b.state));
+    a.dispatch(aEdit(a.state));
+    settle([a, b]);
+    expect(b.state.doc.toJSON()).toEqual(a.state.doc.toJSON());
+    return a.text;
+  };
+
+  it("loses what one types into a block that the other joins to the one before, at the same moment", () => {
+    expect(
+      both(
+        [p("first"), p("second")],
+        (s) => s.tr.join(7),
+        (s) => s.tr.insertText(" typed-by-b", 7 + 1 + 6),
+      ),
+    ).toBe("firstsecond");
+  });
+
+  it("leaves in the first block what one types after the place where the other presses Enter, at the same moment", () => {
+    expect(
+      both(
+        [p("one two three")],
+        (s) => s.tr.split(1 + 4),
+        (s) => s.tr.insertText("!", 1 + 13),
+      ),
+    ).toBe("one !\ntwo three");
+  });
+
+  // The second of them is a limit of this binding, not of Loro: a block
+  // keeps its container through a change of type only between textblocks
+  // that take the same content and marks.
+  it("loses what one types in a block that the other turns into a type with other content rules, at the same moment", () => {
+    expect(
+      both(
+        [p("hello world")],
+        (s) => s.tr.setNodeMarkup(0, schema.nodes.codeBlock),
+        (s) => s.tr.insertText(" there", 1 + 5),
+      ),
+    ).toBe("hello world");
+  });
+
+  it("leaves the text after an inline node that one inserts in the LoroText before it, away from what the other types at its end", () => {
+    // Like Enter: the text after the new node moves to a new LoroText.
+    const [a, b] = pair();
+    a.fill(p("abcdef"));
+    settle([a, b]);
+    b.caretAt(1 + 6);
+    b.type("!");
+    a.dispatch(
+      a.state.tr.insert(1 + 3, schema.nodes.mention.create({ name: "m" })),
+    );
+    settle([a, b]);
+    expect(a.inside()).toEqual([["abc!", "@", "def"]]);
+    expect(b.inside()).toEqual([["abc!", "@", "def"]]);
+  });
+
+  it("does not store a mark put on an inline node", () => {
+    const [a, b] = pair();
+    a.fill(
+      schema.node("paragraph", null, [
+        schema.text("ab"),
+        schema.nodes.mention.create({ name: "m" }),
+      ]),
+    );
+    a.dispatch(a.state.tr.addMark(1, 1 + 3, schema.marks.bold.create()));
+    settle([a, b]);
+    expect(a.state.doc.firstChild?.child(1).marks.length).toBe(1);
+    expect(b.state.doc.firstChild?.child(0).marks.length).toBe(1);
+    expect(b.state.doc.firstChild?.child(1).marks.length).toBe(0);
+  });
+
+  it("ends with an empty paragraph when two people delete one of the last two blocks each, at the same moment", () => {
+    const [a, b] = pair();
+    a.fill(p("one"), p("two"));
+    settle([a, b]);
+    a.dispatch(a.state.tr.delete(0, 5));
+    b.dispatch(b.state.tr.delete(5, 10));
+    settle([a, b]);
+    // The Loro document was left with no block. The first editor to see
+    // that added the one the schema requires, and wrote it.
+    expect(a.state.doc.toJSON()).toEqual({
+      type: "doc",
+      content: [{ type: "paragraph" }],
+    });
+    expect(b.state.doc.toJSON()).toEqual(a.state.doc.toJSON());
+    expect(a.inside()).toEqual([[]]);
+    a.check("after both deleted");
+    b.check("after both deleted");
+  });
+
+  it("doubles the end of a block when both press Enter in its middle at the same moment", () => {
+    expect(
+      both(
+        [p("one two three")],
+        (s) => s.tr.split(1 + 4),
+        (s) => s.tr.split(1 + 8),
+      ),
+    ).toBe("one \ntwo three\nthree");
+  });
+});
+
+// What the binding relies on in loro-crdt, kept as tests so that a new version
+// that behaves differently is noticed.
+describe("loro-crdt, as the binding uses it", () => {
+  const docs = () => {
+    const a = new LoroDoc();
+    const b = new LoroDoc();
+    a.setPeerId(1n);
+    b.setPeerId(2n);
+    a.getText("t").insert(0, "hello ");
+    a.commit();
+    b.import(a.export({ mode: "update" }));
+    // Both type at the end before seeing the other.
+    a.getText("t").insert(6, "aaa");
+    a.commit();
+    b.getText("t").insert(6, "bbb");
+    b.commit();
+    return { a, b };
+  };
+
+  it("a cursor made at the end of a text is not bound to a character, and ends up after what someone else typed there", () => {
+    const { a, b } = docs();
+    const atEnd = a.getText("t").getCursor(9);
+    expect(atEnd?.pos()).toBeUndefined();
+    a.import(b.export({ mode: "update" }));
+    expect(a.getText("t").toString()).toBe("hello aaabbb");
+    expect(atEnd && a.getCursorPos(atEnd)?.offset).toBe(12);
+  });
+
+  it("a cursor bound to the right side of the character before the caret stays after that character", () => {
+    const { a, b } = docs();
+    const afterLast = a.getText("t").getCursor(8, 1);
+    expect(afterLast?.pos()).toEqual({ peer: "1", counter: 8 });
+    a.import(b.export({ mode: "update" }));
+    const found = afterLast && a.getCursorPos(afterLast);
+    // The offset is that of the character; the caret is one further.
+    expect(found?.offset).toBe(8);
+    expect(found?.side).toBe(1);
+  });
+
+  it("subscribers are called during import and commit, not later", () => {
+    const { a, b } = docs();
+    let calls = 0;
+    a.subscribe(() => calls++);
+    a.import(b.export({ mode: "update" }));
+    expect(calls).toBe(1);
+    a.getText("t").insert(0, "x");
+    a.commit();
+    expect(calls).toBe(2);
+  });
+});
