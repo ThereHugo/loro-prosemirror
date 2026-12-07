@@ -1,13 +1,22 @@
 import type { Cursor, LoroEventBatch, LoroMap } from "loro-crdt";
-import { Fragment, Slice } from "prosemirror-model";
-import { type EditorState, Plugin, type StateField } from "prosemirror-state";
+import { Fragment, type Node, Slice } from "prosemirror-model";
+import {
+  type EditorState,
+  Plugin,
+  type StateField,
+  TextSelection,
+  type Transaction,
+} from "prosemirror-state";
 import type { EditorView } from "prosemirror-view";
 
 import {
-  convertPmSelectionToCursors,
+  convertPmSelectionToStableCarets,
   cursorToAbsolutePosition,
+  locateStableCaret,
+  type StableCaret,
 } from "./cursor/common";
 import {
+  adoptEditorNodes,
   clearChangedNodes,
   createNodeFromLoroObj,
   type LoroDocType,
@@ -78,6 +87,8 @@ export const LoroSyncPlugin = (props: LoroSyncPluginProps): Plugin => {
                 props.containerId,
               );
             }
+            // The editor and the Loro document agree again.
+            rememberSelection(state, newEditorState);
             break;
           case "update-state":
             state = { ...state, ...meta.state };
@@ -86,7 +97,21 @@ export const LoroSyncPlugin = (props: LoroSyncPluginProps): Plugin => {
               timestamp: Date.now(),
             });
             break;
+          case "non-local-updates":
+            // The editor now shows what the Loro document holds. The mapping
+            // was filled with nodes built from Loro; the editor made its own
+            // around what changed. Nothing is written back while undoing, so
+            // the mapping is brought to the editor's nodes here.
+            adoptEditorNodes(rootOf(state), newEditorState.doc, state.mapping);
+            rememberSelection(state, newEditorState);
+            break;
           default:
+            // The caret moved and nothing else changed. A change of the
+            // document is followed by a "doc-changed" transaction instead:
+            // until then the Loro document is behind the editor.
+            if (tr.selectionSet && !tr.docChanged) {
+              rememberSelection(state, newEditorState);
+            }
             break;
         }
         return state;
@@ -112,6 +137,29 @@ export const LoroSyncPlugin = (props: LoroSyncPluginProps): Plugin => {
   });
 };
 
+function rootOf(state: LoroSyncPluginState): LoroMap<LoroNodeContainerType> {
+  return state.containerId
+    ? (state.doc.getContainerById(
+        state.containerId,
+      ) as LoroMap<LoroNodeContainerType>)
+    : (state.doc as LoroDocType).getMap(ROOT_DOC_KEY);
+}
+
+function rememberSelection(
+  state: LoroSyncPluginState,
+  editorState: EditorState,
+) {
+  try {
+    state.localSelection = convertPmSelectionToStableCarets(
+      editorState.doc,
+      editorState.selection,
+      state,
+    );
+  } catch {
+    state.localSelection = null;
+  }
+}
+
 // This is called when the plugin's state is associated with an editor view
 function init(view: EditorView) {
   if (view.isDestroyed) {
@@ -136,11 +184,7 @@ function init(view: EditorView) {
     );
   }
 
-  const innerDoc = state.containerId
-    ? (state.doc.getContainerById(
-        state.containerId,
-      ) as LoroMap<LoroNodeContainerType>)
-    : (state.doc as LoroDocType).getMap(ROOT_DOC_KEY);
+  const innerDoc = rootOf(state);
 
   const mapping: LoroNodeMapping = new Map();
   if (innerDoc.size === 0) {
@@ -154,11 +198,7 @@ function init(view: EditorView) {
   } else {
     const schema = view.state.schema;
     // Create node from loro object
-    const node = createNodeFromLoroObj(
-      schema,
-      innerDoc as LoroMap<LoroNodeContainerType>,
-      mapping,
-    );
+    const node = createNodeFromLoroObj(schema, innerDoc, mapping);
     const tr = view.state.tr.replace(
       0,
       view.state.doc.content.size,
@@ -169,7 +209,211 @@ function init(view: EditorView) {
       state: { mapping, docSubscription, snapshot: null },
     });
     view.dispatch(tr);
+    const synced = loroSyncPluginKey.getState(view.state);
+    if (synced) {
+      adoptEditorNodes(innerDoc, view.state.doc, synced.mapping);
+      rememberSelection(synced, view.state);
+    }
   }
+}
+
+/** The children a change touched: [from, oldTo) before it, [from, newTo) after. */
+type ChangedRange = { from: number; oldTo: number; newTo: number };
+
+/**
+ * Adds to `tr` the smallest replacement that turns the content of `old` into
+ * the content of `next`, where `start` is the position at which that content
+ * starts. Nodes that did not change are the same objects on both sides,
+ * because `next` was built with the mapping. Returns the range of children
+ * that changed, at the depth where the change is.
+ */
+function replaceChanged(
+  tr: Transaction,
+  old: Node,
+  next: Node,
+  start: number,
+): ChangedRange | null {
+  let first = 0;
+  let from = start;
+  while (
+    first < old.childCount &&
+    first < next.childCount &&
+    old.child(first) === next.child(first)
+  ) {
+    from += old.child(first).nodeSize;
+    first++;
+  }
+  let oldEnd = old.childCount;
+  let newEnd = next.childCount;
+  let tail = 0;
+  while (
+    oldEnd > first &&
+    newEnd > first &&
+    old.child(oldEnd - 1) === next.child(newEnd - 1)
+  ) {
+    tail += old.child(oldEnd - 1).nodeSize;
+    oldEnd--;
+    newEnd--;
+  }
+  if (first === oldEnd && first === newEnd) {
+    return null;
+  }
+
+  if (oldEnd - first === 1 && newEnd - first === 1) {
+    // One child changed.
+    const was = old.child(first);
+    const now = next.child(first);
+    if (was.isTextblock && was.sameMarkup(now)) {
+      // Only its text did: replace only that text. The caret of someone who
+      // is typing in this block, the decorations and the composition in
+      // progress then stay where they are.
+      const diffStart = was.content.findDiffStart(now.content);
+      const diffEnd = was.content.findDiffEnd(now.content);
+      if (diffStart == null || diffEnd == null) {
+        return null;
+      }
+      let { a: endWas, b: endNow } = diffEnd;
+      const overlap = diffStart - Math.min(endWas, endNow);
+      if (overlap > 0) {
+        endWas += overlap;
+        endNow += overlap;
+      }
+      tr.replace(
+        from + 1 + diffStart,
+        from + 1 + endWas,
+        now.slice(diffStart, endNow),
+      );
+      return { from, oldTo: from + was.nodeSize, newTo: from + now.nodeSize };
+    }
+    if (
+      !was.isLeaf &&
+      !was.inlineContent &&
+      !now.inlineContent &&
+      was.sameMarkup(now)
+    ) {
+      // A node that holds blocks, such as a list: only what changed in it.
+      return replaceChanged(tr, was, now, from + 1);
+    }
+  }
+
+  const changed: Node[] = [];
+  for (let i = first; i < newEnd; i++) {
+    changed.push(next.child(i));
+  }
+  const oldTo = start + old.content.size - tail;
+  tr.replaceWith(from, oldTo, Fragment.from(changed));
+  return { from, oldTo, newTo: start + next.content.size - tail };
+}
+
+/**
+ * Where a position inside changed blocks is afterwards, when Loro cannot say.
+ *
+ * A block is one container and Loro cannot move text from one container to
+ * another. So when someone else presses Enter before the caret, or joins the
+ * caret's block to the one above, the text around the caret is deleted in one
+ * block and inserted again in another, and the cursor that was bound to it has
+ * nothing left to point at.
+ *
+ * This is a guess from the text alone. Taking the changed blocks as one
+ * string, a caret in the part that is the same before and after keeps its
+ * place in that part. A caret inside the part that differs gets no answer.
+ */
+function sameTextPlace(
+  before: Node,
+  after: Node,
+  range: ChangedRange,
+  pos: number,
+): number | null {
+  if (pos < range.from || pos > range.oldTo) {
+    return null;
+  }
+  const was = inlineBetween(before, range.from, range.oldTo);
+  const now = inlineBetween(after, range.from, range.newTo);
+  const upTo = inlineBetween(before, range.from, pos);
+  if (was == null || now == null || upTo == null) {
+    return null;
+  }
+  let left = upTo.length;
+  if (was !== now) {
+    const most = Math.min(was.length, now.length);
+    let head = 0;
+    while (head < most && was.charCodeAt(head) === now.charCodeAt(head)) {
+      head++;
+    }
+    let tail = 0;
+    while (
+      tail < most - head &&
+      was.charCodeAt(was.length - 1 - tail) ===
+        now.charCodeAt(now.length - 1 - tail)
+    ) {
+      tail++;
+    }
+    if (left >= was.length - tail) {
+      left += now.length - was.length;
+    } else if (left > head) {
+      return null;
+    }
+  }
+  const atStart = before.resolve(pos).parentOffset === 0;
+  let found: number | null = null;
+  let last: number | null = null;
+  after.nodesBetween(range.from, range.newTo, (node, at) => {
+    if (found != null) {
+      return false;
+    }
+    if (!node.isTextblock) {
+      return true;
+    }
+    // One position for each character and each inline node, as in
+    // `inlineBetween`.
+    const size = node.content.size;
+    // At a boundary, the start of a block stays the start of a block.
+    if (left < size || (left === size && !atStart)) {
+      found = at + 1 + left;
+    } else {
+      left -= size;
+    }
+    last = at + 1 + size;
+    return false;
+  });
+  return found ?? last;
+}
+
+/**
+ * The inline content of the textblocks between two positions, as one string
+ * with one character for each position: the text, and a placeholder for each
+ * inline node. Null when an inline node takes more than one position.
+ */
+function inlineBetween(doc: Node, from: number, to: number): string | null {
+  let out: string | null = "";
+  doc.nodesBetween(from, to, (node, at) => {
+    if (out == null) {
+      return false;
+    }
+    if (!node.isTextblock) {
+      return true;
+    }
+    let start = at + 1;
+    node.forEach((child) => {
+      const end = start + child.nodeSize;
+      if (out == null) {
+        return;
+      }
+      if (child.isText) {
+        out += child.text!.slice(
+          Math.max(from, start) - start,
+          Math.max(Math.min(to, end), start) - start,
+        );
+      } else if (child.nodeSize !== 1) {
+        out = null;
+      } else if (start >= from && end <= to) {
+        out += "\ufffc";
+      }
+      start = end;
+    });
+    return false;
+  });
+  return out;
 }
 
 function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
@@ -184,39 +428,88 @@ function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
   }
 
   const mapping = state.mapping;
+  const root = rootOf(state);
   clearChangedNodes(state.doc as LoroDocType, event, mapping);
   const node = createNodeFromLoroObj(
     view.state.schema,
-    state.containerId
-      ? (state.doc.getContainerById(
-          state.containerId,
-        ) as LoroMap<LoroNodeContainerType>)
-      : (state.doc as LoroDocType).getMap(ROOT_DOC_KEY),
+    root,
     mapping,
-  );
-  const { anchor, focus } = convertPmSelectionToCursors(
-    view.state.doc,
-    view.state.selection,
-    state,
-  );
+  ) as Node | null;
+  if (node == null) {
+    // What Loro holds cannot be shown with this schema. Leave the editor as
+    // it is: replacing its content with nothing would then be written back.
+    return;
+  }
 
-  let tr = view.state.tr.replace(
-    0,
-    view.state.doc.content.size,
-    new Slice(Fragment.from(node), 0, 0),
-  );
+  const editorState = view.state;
+  let tr = editorState.tr;
+  let range = replaceChanged(tr, editorState.doc, node, 0);
+  if (!tr.doc.eq(node)) {
+    // It could not be said as a small replacement: replace everything.
+    tr = editorState.tr.replaceWith(
+      0,
+      editorState.doc.content.size,
+      node.content,
+    );
+    range = {
+      from: 0,
+      oldTo: editorState.doc.content.size,
+      newTo: tr.doc.content.size,
+    };
+  }
+  if (!tr.docChanged) {
+    adoptEditorNodes(root, editorState.doc, mapping);
+    return;
+  }
 
+  // Put the selection where its text went, in the same transaction. The
+  // carets were taken before this change reached the Loro document. Taken
+  // now, from the offsets of the editor, they would point at other
+  // characters: the Loro document already holds the change.
+  const selection = editorState.selection;
+  const remembered = state.localSelection;
+  if (selection instanceof TextSelection && remembered) {
+    const place = (caret: StableCaret, was: number): number | null => {
+      const found = locateStableCaret(
+        caret,
+        state.doc as LoroDocType,
+        mapping,
+        root.id,
+      );
+      if (found?.exact) {
+        return found.pos;
+      }
+      // What the caret was bound to is gone. If the blocks around it were
+      // only cut differently, it keeps its place in their text.
+      const guess = range
+        ? sameTextPlace(editorState.doc, tr.doc, range, was)
+        : null;
+      return guess ?? found?.pos ?? null;
+    };
+    const anchor = place(remembered.anchor, selection.anchor);
+    const head = selection.empty
+      ? anchor
+      : place(remembered.focus, selection.head);
+    const size = tr.doc.content.size;
+    if (
+      anchor != null &&
+      head != null &&
+      anchor >= 0 &&
+      head >= 0 &&
+      anchor <= size &&
+      head <= size
+    ) {
+      tr.setSelection(
+        TextSelection.between(tr.doc.resolve(anchor), tr.doc.resolve(head)),
+      );
+    }
+  }
+
+  tr.setMeta("addToHistory", false);
   tr.setMeta(loroSyncPluginKey, {
     type: "non-local-updates",
   });
   view.dispatch(tr);
-
-  if (anchor == null) {
-    return;
-  }
-  setTimeout(() => {
-    syncCursorsToPmSelection(view, anchor, focus);
-  });
 }
 
 /**
@@ -237,8 +530,20 @@ export function syncCursorsToPmSelection(
   }
 
   const { doc, mapping } = state;
-  const anchorPos = cursorToAbsolutePosition(anchor, doc, mapping)[0];
-  const focusPos = focus && cursorToAbsolutePosition(focus, doc, mapping)[0];
+  const anchorPos = cursorToAbsolutePosition(
+    anchor,
+    doc as LoroDocType,
+    mapping,
+    state.containerId,
+  )[0];
+  const focusPos =
+    focus &&
+    cursorToAbsolutePosition(
+      focus,
+      doc as LoroDocType,
+      mapping,
+      state.containerId,
+    )[0];
   if (anchorPos == null) {
     return;
   }

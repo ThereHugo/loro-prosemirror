@@ -1,11 +1,13 @@
 import {
   type ContainerID,
   Cursor,
+  isContainer,
   LoroList,
+  LoroMap,
   LoroText,
   type PeerID,
 } from "loro-crdt";
-import { Node } from "prosemirror-model";
+import { Node, type ResolvedPos } from "prosemirror-model";
 import { EditorState, Plugin, PluginKey, Selection } from "prosemirror-state";
 import {
   Decoration,
@@ -18,6 +20,7 @@ import {
   type LoroDocType,
   type LoroNode,
   type LoroNodeMapping,
+  ROOT_DOC_KEY,
   WEAK_NODE_TO_LORO_CONTAINER_MAPPING,
 } from "../lib";
 import {
@@ -26,6 +29,13 @@ import {
 } from "../sync-plugin-key";
 
 export type CursorUser = { name: string; color: string };
+
+/**
+ * A caret in a form that survives changes made by others. At the very start
+ * of a textblock it is tied to the block, and stays at its start whatever is
+ * inserted there. Anywhere else it is a Loro cursor.
+ */
+export type StableCaret = { cursor?: Cursor; block?: ContainerID };
 export type CursorPresenceState = {
   anchor?: Cursor;
   focus?: Cursor;
@@ -222,6 +232,7 @@ function createDecorations(
       cursor.focus,
       doc as LoroDocType,
       loroState.mapping,
+      loroState.containerId,
     );
     d.push(Decoration.widget(focus, createCursor(peer as PeerID)));
     if (!cursorEq(cursor.anchor, cursor.focus)) {
@@ -229,6 +240,7 @@ function createDecorations(
         cursor.anchor,
         doc as LoroDocType,
         loroState.mapping,
+        loroState.containerId,
       );
       d.push(
         Decoration.inline(
@@ -288,6 +300,34 @@ export function convertPmSelectionToCursors(
   return { anchor, focus };
 }
 
+/**
+ * The selection as carets that survive changes made by others. The editor and
+ * the Loro document must agree when this is called: the offsets are those of
+ * the ProseMirror document, looked up in the Loro document.
+ */
+export function convertPmSelectionToStableCarets(
+  pmRootNode: Node,
+  selection: Selection,
+  loroState: LoroSyncPluginState,
+): { anchor: StableCaret; focus: StableCaret } {
+  const anchor = stableCaretAt(
+    pmRootNode,
+    selection.anchor,
+    loroState.doc as LoroDocType,
+    loroState.mapping,
+  );
+  const focus =
+    selection.head == selection.anchor
+      ? anchor
+      : stableCaretAt(
+          pmRootNode,
+          selection.head,
+          loroState.doc as LoroDocType,
+          loroState.mapping,
+        );
+  return { anchor, focus };
+}
+
 function getByValue(map: Map<ContainerID, Node | Node[]>, searchValue: Node) {
   for (let [key, value] of map.entries()) {
     if (value === searchValue) return key;
@@ -300,118 +340,239 @@ function absolutePositionToCursor(
   doc: LoroDocType,
   mapping: LoroNodeMapping,
 ): Cursor | undefined {
+  const caret = stableCaretAt(pmRootNode, anchor, doc, mapping);
+  if (caret.cursor == null && caret.block == null && anchor > 1) {
+    console.error("Cannot find the loroNode");
+  }
+  return caret.cursor;
+}
+
+function stableCaretAt(
+  pmRootNode: Node,
+  anchor: number,
+  doc: LoroDocType,
+  mapping: LoroNodeMapping,
+): StableCaret {
   const pos = pmRootNode.resolve(anchor);
   const nodeParent = pos.node(pos.depth);
-  const offset = pos.parentOffset;
 
   const loroId =
     WEAK_NODE_TO_LORO_CONTAINER_MAPPING.get(nodeParent) ??
     getByValue(mapping, nodeParent);
   if (!loroId) {
-    if (anchor > 1) {
-      console.error("Cannot find the loroNode");
-    }
-    return;
+    return {};
   }
 
-  const loroMap: LoroNode = doc.getMap(loroId as any);
-  const children = loroMap.get(CHILDREN_KEY);
-  if (children.length == 0) {
-    // This is a new line, so we can use the list cursor instead
-    return children.getCursor(0);
+  const loroMap = doc.getContainerById(loroId);
+  const children =
+    loroMap instanceof LoroMap ? loroMap.get(CHILDREN_KEY) : null;
+  if (!(children instanceof LoroList)) {
+    return {};
   }
 
-  let index = offset;
-  let childIndex = 0;
-  while (index >= 0 && childIndex < children.length) {
-    const child = children.get(childIndex);
-    childIndex += 1;
+  return {
+    cursor: cursorInChildren(children, nodeParent, pos, mapping),
+    block:
+      nodeParent.inlineContent && pos.parentOffset === 0 ? loroId : undefined,
+  };
+}
+
+function sizeOfMapped(mapped: Node | Node[] | undefined): number {
+  if (mapped == null) {
+    return 1;
+  }
+  return Array.isArray(mapped)
+    ? mapped.reduce((sum, node) => sum + node.nodeSize, 0)
+    : mapped.nodeSize;
+}
+
+function cursorInChildren(
+  children: LoroList,
+  nodeParent: Node,
+  pos: ResolvedPos,
+  mapping: LoroNodeMapping,
+): Cursor | undefined {
+  if (!nodeParent.inlineContent) {
+    // Between two blocks.
+    return children.getCursor(Math.min(pos.index(), children.length));
+  }
+
+  // A block can hold more than one LoroText: text around an inline node, or
+  // the texts two people created in the same empty block.
+  let consumed = 0;
+  for (let i = 0; i < children.length; i++) {
+    const child = children.get(i);
     if (child instanceof LoroText) {
-      return child.getCursor(index);
-    } else {
-      if (index == 0) {
+      const inside = pos.parentOffset - consumed;
+      if (inside <= child.length) {
+        if (inside > 0) {
+          // Bound to the character on the left of the caret, on its right
+          // side. What someone else inserts at this very place then lands
+          // after the caret. Bound to the character on the right, as a
+          // default cursor is, the caret would be carried after it, into the
+          // middle of what the two are typing.
+          // A character can be two code units long: bind to its start.
+          const before = child.charAt(inside - 1).length || 1;
+          return child.getCursor(Math.max(inside - before, 0), 1);
+        }
+        return child.length > 0 ? child.getCursor(0, -1) : child.getCursor(0);
+      }
+      consumed += child.length;
+    } else if (isContainer(child)) {
+      if (pos.parentOffset <= consumed) {
         // This happens when user selects an image or a horizontal rule
-        if (childIndex < children.length) {
-          // Select next text node
-          index += 1;
+        return children.getCursor(i);
+      }
+      consumed += sizeOfMapped(mapping.get(child.id));
+    }
+  }
+
+  // This is a new line, or the end of the block: use the list cursor.
+  return children.getCursor(children.length);
+}
+
+/**
+ * Where a cursor is in the ProseMirror document that `mapping` describes.
+ * `exact` is false when what the cursor was bound to is gone (its character
+ * or its whole block was deleted): the position is then Loro's best guess,
+ * and `update` is the cursor to use from now on.
+ */
+export function locateCursor(
+  cursor: Cursor,
+  doc: LoroDocType,
+  mapping: LoroNodeMapping,
+  rootId?: ContainerID,
+): { pos: number; exact: boolean; update?: Cursor } | null {
+  let found: ReturnType<LoroDocType["getCursorPos"]>;
+  try {
+    found = doc.getCursorPos(cursor);
+  } catch {
+    return null;
+  }
+  if (!found) {
+    return null;
+  }
+  // The offset is that of the character the cursor is bound to. Bound to its
+  // right side, the caret is one character further.
+  const bound = (found.update ?? cursor).pos() !== undefined;
+  let index = found.offset;
+  if (bound && found.side === 1) {
+    const container = doc.getContainerById(cursor.containerId());
+    index +=
+      container instanceof LoroText && found.offset < container.length
+        ? container.charAt(found.offset).length || 1
+        : 1;
+  }
+  const pos = positionInContainer(
+    cursor.containerId(),
+    index,
+    doc,
+    mapping,
+    rootId,
+  );
+  if (pos == null) {
+    return null;
+  }
+  return { pos, exact: found.update === undefined, update: found.update };
+}
+
+/** Where a stable caret is in the document that `mapping` describes. */
+export function locateStableCaret(
+  caret: StableCaret,
+  doc: LoroDocType,
+  mapping: LoroNodeMapping,
+  rootId?: ContainerID,
+): { pos: number; exact: boolean } | null {
+  if (caret.block != null) {
+    const start = positionInContainer(caret.block, 0, doc, mapping, rootId);
+    if (start != null) {
+      return { pos: start, exact: true };
+    }
+  }
+  return caret.cursor ? locateCursor(caret.cursor, doc, mapping, rootId) : null;
+}
+
+/**
+ * Follows the path of a container down the ProseMirror document. For a text
+ * or a list, the position of `index` in it; for a node, the start of its
+ * content. Null when the container is not in the document any more.
+ */
+function positionInContainer(
+  containerId: ContainerID,
+  index: number,
+  doc: LoroDocType,
+  mapping: LoroNodeMapping,
+  rootId?: ContainerID,
+): number | null {
+  const root = rootId ? doc.getContainerById(rootId) : doc.getMap(ROOT_DOC_KEY);
+  if (!(root instanceof LoroMap)) {
+    return null;
+  }
+  const path = doc.getPathToContainer(containerId);
+  const rootPath = doc.getPathToContainer(root.id);
+  if (
+    path == null ||
+    rootPath == null ||
+    rootPath.some((step, i) => path[i] !== step)
+  ) {
+    return null;
+  }
+
+  let map: LoroMap = root;
+  let node = mapping.get(map.id);
+  // Position of the start of the content of `node`.
+  let start = 0;
+  for (let step = rootPath.length; step < path.length; step += 2) {
+    if (node == null || Array.isArray(node) || path[step] !== CHILDREN_KEY) {
+      return null;
+    }
+    const list = map.get(CHILDREN_KEY);
+    if (!(list instanceof LoroList)) {
+      return null;
+    }
+    const at = path[step + 1];
+    // The cursor is in this list, or in the text or the node at `at`.
+    const upTo = typeof at === "number" ? at : index;
+    let offset = 0;
+    if (node.inlineContent || node.childCount !== list.length) {
+      for (let i = 0; i < Math.min(upTo, list.length); i++) {
+        const item = list.get(i);
+        if (item instanceof LoroText) {
+          offset += item.length;
+        } else if (isContainer(item)) {
+          offset += sizeOfMapped(mapping.get(item.id));
         }
       }
-
-      index -= 1;
+    } else {
+      for (let i = 0; i < Math.min(upTo, node.childCount); i++) {
+        offset += node.child(i).nodeSize;
+      }
     }
+    if (typeof at !== "number") {
+      return start + offset;
+    }
+    const target = list.get(at);
+    if (target instanceof LoroText) {
+      return start + offset + Math.min(index, target.length);
+    }
+    if (!(target instanceof LoroMap)) {
+      return null;
+    }
+    map = target;
+    node = mapping.get(map.id);
+    start += offset + 1;
   }
-
-  // Selection is not on text
-  return undefined;
+  return node != null ? start : null;
 }
 
 export function cursorToAbsolutePosition(
   cursor: Cursor,
   doc: LoroDocType,
   mapping: LoroNodeMapping,
+  rootId?: ContainerID,
 ): [number, Cursor | undefined] {
-  const containerId = cursor.containerId();
-  let index = -1;
-  let targetChildId: ContainerID;
-  let loroNode: LoroNode | undefined;
-  let update: Cursor | undefined;
-  if (containerId.endsWith("List")) {
-    const loroList = doc.getContainerById(containerId) as LoroList | undefined;
-    if (!loroList) {
-      return [1, undefined];
-    }
-
-    const parentNode = loroList.parent();
-    if (!parentNode) {
-      return [1, undefined];
-    }
-
-    targetChildId = parentNode.id;
-    loroNode = parentNode.parent()?.parent() as LoroNode | undefined;
-    index = 0;
-  } else {
-    const loroText = doc.getText(containerId);
-    const pos = doc.getCursorPos(cursor);
-    if (!pos) {
-      return [1, undefined];
-    }
-    update = pos.update;
-    index += pos.offset;
-    targetChildId = loroText.id;
-    loroNode = loroText.parent()?.parent() as LoroNode | undefined;
-  }
-  while (loroNode != null) {
-    const children = loroNode.get(CHILDREN_KEY);
-    if (children instanceof LoroList) {
-      const childIds = children.toArray() as LoroNode[];
-      for (const iter of childIds) {
-        if (iter.id === targetChildId) {
-          break;
-        }
-
-        const mapped = mapping.get(iter.id);
-        if (Array.isArray(mapped)) {
-          mapped.forEach((child) => {
-            index += child.nodeSize;
-          });
-        } else {
-          if (mapped != null) {
-            index += mapped.nodeSize;
-          } else {
-            console.error(childIds, children.toJSON());
-          }
-        }
-      }
-
-      targetChildId = loroNode.id;
-      loroNode = loroNode.parent()?.parent() as LoroNode | undefined;
-      index += 1;
-    } else {
-      throw new Error("Unreachable code");
-    }
-  }
-
-  return [index, update];
+  const found = locateCursor(cursor, doc, mapping, rootId);
+  return found ? [found.pos, found.update] : [1, undefined];
 }
 
 export function cursorEq(a?: Cursor | null, b?: Cursor | null) {
