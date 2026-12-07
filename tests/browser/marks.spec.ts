@@ -5,7 +5,7 @@
 // holds, the editor equals its Loro document, the browser's selection is the
 // editor's, nothing was logged as an error, both see the same document, and
 // each sees the other's cursor where the other's caret is.
-import { bold, bothOrders, p, page, test } from "./people";
+import { bold, bothOrders, expect, p, page, test } from "./people";
 
 const SENTENCE = "one quick brown fox jumps";
 
@@ -354,6 +354,34 @@ test.describe("a mark switched on at an empty caret, then typing", () => {
       await a.type("BOLD");
       await room.agree("then", {
         A: "one quick <b:BOLD>|brown fox jumps",
+      });
+    },
+  );
+
+  // The mark was switched on for a place in a text. When that text is gone,
+  // the mark is not carried to wherever the caret ends up.
+  bothOrders(
+    "when the other deletes the paragraph the caret is in: the mark is dropped",
+    async (open) => {
+      const room = await open(
+        page(p("one quick brown fox"), p("second"), p("third")),
+      );
+      const [a, b] = room.people;
+      await a.caret("sec|ond");
+      await room.sync();
+      await a.press("Mod+b");
+      await b.caret("one quick brown fox|");
+      await b.press("Shift+ArrowRight", 7);
+      expect(await b.mine()).toEqual([
+        "one quick brown fox[",
+        "second]",
+        "third",
+      ]);
+      await b.press("Backspace");
+      await room.deliver(b, a);
+      await a.type("X");
+      await room.agree("then", {
+        A: ["one quick brown fox", "X|third"],
       });
     },
   );

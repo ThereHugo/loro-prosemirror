@@ -305,6 +305,8 @@ function renderDom(root: HTMLElement, nameOf: (peer: string) => string) {
             lines.push(
               `(not in a textblock) {${item.querySelector("div")?.textContent ?? "?"}}`,
             );
+          } else {
+            lines.push(`(in a list) <${item.tagName.toLowerCase()}>`);
           }
         }
       } else {
@@ -391,6 +393,7 @@ function see(): Seen {
       ];
   const others: Marker[] = [];
   const seenCursors: { name: string; pos: number }[] = [];
+  const highlights: { name: string; from: number; to: number }[] = [];
   for (const found of cursors.getState(state)?.find() ?? []) {
     const decoration = found as Decoration & {
       type: { toDOM?: HTMLElement; attrs?: { [key: string]: string } };
@@ -403,6 +406,7 @@ function see(): Seen {
     } else {
       // A selection is drawn in each textblock it covers.
       const name = nameOf(decoration.type.attrs?.["data-peer"] ?? "?");
+      highlights.push({ name, from: decoration.from, to: decoration.to });
       state.doc.nodesBetween(decoration.from, decoration.to, (node, pos) => {
         if (!node.isTextblock) {
           return true;
@@ -453,6 +457,7 @@ function see(): Seen {
     focused: view.hasFocus() && document.hasFocus(),
     storedMarks: state.storedMarks?.map((mark) => mark.type.name) ?? null,
     cursors: seenCursors,
+    highlights,
     canUndo: canUndo(state),
     canRedo: canRedo(state),
   };

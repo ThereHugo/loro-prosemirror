@@ -453,10 +453,8 @@ test.describe("a cursor is only ever drawn where its owner's caret is", () => {
       await b.press("Backspace");
       // A has the deletion, and still the cursor B had before it.
       await room.deliver(b, a, { what: "doc" });
-      const steps = await room.cursorSteps(a, b);
-      for (const seen of steps) {
-        expect(seen).toEqual(["one{A} quick brown fox", "second paragrap"]);
-      }
+      // A's caret has not moved: A has nothing to send.
+      expect(await room.cursorSteps(a, b)).toEqual([]);
       await room.shows("then", {
         A: ["one quick brown fox", "second paragrap{B}"],
         B: ["one{A} quick brown fox", "second paragrap"],
@@ -478,14 +476,9 @@ test.describe("a cursor is only ever drawn where its owner's caret is", () => {
       await room.deliver(a, b);
       await b.type("B");
       await room.deliver(b, a, { what: "doc" });
-      const steps = await room.cursorSteps(a, b);
-      for (const seen of steps) {
-        expect(seen).toEqual([
-          "one quick",
-          "{A} brownB fox",
-          "second paragraph",
-        ]);
-      }
+      // A's caret has not moved: A has nothing to send. Sent one at a time,
+      // what A did send before would each show A's cursor where A is not.
+      expect(await room.cursorSteps(a, b)).toEqual([]);
       await room.shows("then", {
         A: ["one quick", " brownB{B} fox", "second paragraph"],
         B: ["one quick", "{A} brownB fox", "second paragraph"],
@@ -518,4 +511,33 @@ test.describe("a cursor is only ever drawn where its owner's caret is", () => {
       });
     },
   );
+
+  // loro-crdt's store for cursors keeps, of two states sent in the same
+  // millisecond, the first. Keys that were waiting are handled within one.
+  bothOrders("after letters typed in one burst", async (open) => {
+    const room = await open(
+      page(p("one quick brown fox"), p("second paragraph")),
+    );
+    const [a] = room.people;
+    await a.caret("quick| brown");
+    await room.sync();
+    await a.burst("x", "y", "z");
+    await room.shows("A has typed xyz", {
+      B: ["one quickxyz{A} brown fox", "second paragraph"],
+    });
+  });
+
+  bothOrders("after an undo that moves the caret twice", async (open) => {
+    const room = await open(
+      page(p("one quick brown fox"), p("second paragraph")),
+    );
+    const [a] = room.people;
+    await a.select("quick [brown ]fox");
+    await a.press("Backspace");
+    await room.sync();
+    await a.press("Mod+z");
+    await room.shows("A has deleted a word and pressed Mod+z", {
+      B: ["one quick {A[brown ]}{A}fox", "second paragraph"],
+    });
+  });
 });

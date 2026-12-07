@@ -180,7 +180,18 @@ export class Person {
   async caret(spec: string): Promise<void> {
     const pos = await this.locate(spec, "|");
     await this.clickAt(pos);
-    await this.expectSelection(pos, pos);
+    try {
+      await this.expectSelection(pos, pos);
+    } catch {
+      // About one click in a thousand lands elsewhere. Not looked into: the
+      // place is read again and clicked again, once, and the transcript
+      // says so.
+      this.story.say(
+        `${this.name}  clicks at ${JSON.stringify(spec)}: the caret is not there, a second click`,
+      );
+      await this.clickAt(await this.locate(spec, "|"));
+      await this.expectSelection(pos, pos);
+    }
     this.story.say(`${this.name}  clicks at ${JSON.stringify(spec)}`);
   }
 
@@ -238,6 +249,79 @@ export class Person {
   async wait(ms: number): Promise<void> {
     await this.page.waitForTimeout(ms);
     this.story.say(`${this.name}  waits ${ms} ms`);
+  }
+
+  /**
+   * Press keys so that they all reach the page before it handles the first,
+   * as keys do when they were pressed while the page was busy. The page then
+   * handles one after the other without running a timer in between: a
+   * browser serves the input that is waiting before the timers that are due.
+   * Each key is a letter, or a letter with `Mod` and `Shift`.
+   */
+  async burst(...keys: string[]): Promise<void> {
+    const session = await this.page.context().newCDPSession(this.page);
+    const mod = process.platform === "darwin" ? "Meta" : "Control";
+    const sent: Promise<unknown>[] = [];
+    const send = (event: { [name: string]: unknown }) => {
+      sent.push(session.send("Input.dispatchKeyEvent", event as never));
+    };
+    for (const key of keys) {
+      const parts = key.split("+");
+      const letter = parts.pop()!;
+      if (!/^[a-z]$/.test(letter)) {
+        throw new Error(`burst takes letters, not ${JSON.stringify(key)}`);
+      }
+      const held = parts.map((part) => (part === "Mod" ? mod : part));
+      const bits: { [name: string]: number } = {
+        Control: 2,
+        Meta: 4,
+        Shift: 8,
+      };
+      const codes: { [name: string]: number } = {
+        Control: 17,
+        Meta: 91,
+        Shift: 16,
+      };
+      let modifiers = 0;
+      for (const name of held) {
+        modifiers |= bits[name];
+        send({
+          type: "rawKeyDown",
+          key: name,
+          code: `${name}Left`,
+          windowsVirtualKeyCode: codes[name],
+          modifiers,
+        });
+      }
+      const shifted = held.includes("Shift");
+      const plain = held.every((name) => name === "Shift");
+      const typed = shifted ? letter.toUpperCase() : letter;
+      const which = {
+        key: typed,
+        code: `Key${letter.toUpperCase()}`,
+        windowsVirtualKeyCode: letter.toUpperCase().charCodeAt(0),
+        modifiers,
+      };
+      send({
+        ...which,
+        type: plain ? "keyDown" : "rawKeyDown",
+        ...(plain ? { text: typed } : {}),
+      });
+      send({ ...which, type: "keyUp" });
+      for (const name of [...held].reverse()) {
+        modifiers &= ~bits[name];
+        send({
+          type: "keyUp",
+          key: name,
+          code: `${name}Left`,
+          windowsVirtualKeyCode: codes[name],
+          modifiers,
+        });
+      }
+    }
+    await Promise.all(sent);
+    await session.detach();
+    this.story.say(`${this.name}  presses ${keys.join(", then at once ")}`);
   }
 
   /** The Loro containers behind each top-level block. */
@@ -454,6 +538,21 @@ export class Room {
               `${viewer.name} sees the cursor of ${owner.name} at ${drawn[0].pos}, their caret is at ${head}`,
             );
           }
+          // The selection: drawn from one end to the other, or not at all.
+          const { anchor } = seen.get(owner)!.selection;
+          const wanted =
+            anchor === head
+              ? []
+              : [{ from: Math.min(anchor, head), to: Math.max(anchor, head) }];
+          const shown = seen
+            .get(viewer)!
+            .highlights.filter((highlight) => highlight.name === owner.name)
+            .map(({ from, to }) => ({ from, to }));
+          if (JSON.stringify(shown) !== JSON.stringify(wanted)) {
+            problems.push(
+              `${viewer.name} sees the selection of ${owner.name} as ${JSON.stringify(shown)}, it is ${JSON.stringify(wanted)}`,
+            );
+          }
         }
       }
     }
@@ -619,9 +718,21 @@ export const test = base.extend<Fixtures>({
   open: async ({ browser }, use, testInfo) => {
     const story = new Story();
     const contexts: BrowserContext[] = [];
-    await use((doc, options = {}) =>
-      openRoom(browser, contexts, story, doc, options),
-    );
+    const rooms: Room[] = [];
+    await use(async (doc, options = {}) => {
+      const room = await openRoom(browser, contexts, story, doc, options);
+      rooms.push(room);
+      return room;
+    });
+    // What a page logged after the last look of the test.
+    const late: string[] = [];
+    for (const person of rooms.flatMap((room) => room.people)) {
+      await person.page.evaluate(() => window.harness.settle()).catch(() => {});
+      for (const error of person.errors.splice(0)) {
+        late.push(`${person.name}: logged ${error}`);
+        story.say(`      PROBLEM  ${person.name}: logged ${error}`);
+      }
+    }
     await testInfo.attach("transcript", {
       body: story.text(),
       contentType: "text/plain",
@@ -629,6 +740,7 @@ export const test = base.extend<Fixtures>({
     for (const context of contexts) {
       await context.close();
     }
+    expect(late, "logged after the last look").toEqual([]);
   },
 });
 

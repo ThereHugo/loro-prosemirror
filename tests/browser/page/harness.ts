@@ -40,6 +40,8 @@ export type Seen = {
   storedMarks: string[] | null;
   /** Where each other person's cursor is drawn. */
   cursors: { name: string; pos: number }[];
+  /** The range drawn as each other person's selection. */
+  highlights: { name: string; from: number; to: number }[];
   canUndo: boolean;
   canRedo: boolean;
 };

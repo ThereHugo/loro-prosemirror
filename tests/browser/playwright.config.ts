@@ -26,6 +26,7 @@ export default defineConfig({
     command: `pnpm exec vite --config tests/browser/page/vite.config.ts --host 127.0.0.1 --port ${port} --strictPort`,
     cwd: "../..",
     url: `http://127.0.0.1:${port}`,
-    reuseExistingServer: !process.env.CI,
+    // Never a server that is already there: it may serve other sources.
+    reuseExistingServer: false,
   },
 });
