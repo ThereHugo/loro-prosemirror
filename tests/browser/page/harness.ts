@@ -1,0 +1,66 @@
+// What the page of one person exposes to the test, as `window.harness`.
+//
+// The test drives the editor with the keyboard and the mouse. This object is
+// for the rest: starting the editor on a document, carrying updates between
+// the pages, and reading what the person sees. Nothing here changes the
+// editor's content or selection.
+
+/** A ProseMirror document as JSON. */
+export type DocJson = { type: string; content?: unknown[] };
+
+export type StartOptions = {
+  /** Shown on this person's cursor in the other editors. */
+  name: string;
+  /** The Loro peer id, as a decimal string. */
+  peer: string;
+  /** The document everyone starts from: a Loro snapshot, base64. */
+  base: string;
+  /** Undo merge interval in ms. Left out: the library's default. */
+  mergeInterval?: number;
+};
+
+export type Seen = {
+  /** The editor's document, one line per textblock, marks as `<b:text>`. */
+  lines: string[];
+  /** The same with the person's own selection: `|`, or `[` and `]`. */
+  mine: string[];
+  /** The same with the others' cursors too: `{Name}`, `{Name[` and `]}`. */
+  all: string[];
+  /** The document with only the others' cursors, from the editor's state. */
+  remote: string[];
+  /** The same, read from the DOM: what is on screen. */
+  screen: string[];
+  /** The document built anew from the Loro document. */
+  loro: string[];
+  selection: { anchor: number; head: number };
+  /** The browser's own selection, as positions in the document. */
+  domSelection: { anchor: number; head: number } | null;
+  focused: boolean;
+  /** Marks switched on at the caret for the next typed character. */
+  storedMarks: string[] | null;
+  /** Where each other person's cursor is drawn. */
+  cursors: { name: string; pos: number }[];
+  canUndo: boolean;
+  canRedo: boolean;
+};
+
+export type Harness = {
+  /** A Loro snapshot of `doc`, written by a peer that is nobody's. */
+  makeBase(doc: DocJson): string;
+  start(options: StartOptions): void;
+  /** The document updates made here since the last call, base64. */
+  take(): string[];
+  receive(updates: string[], how: "batch" | "each"): void;
+  takePresence(): string[];
+  receivePresence(updates: string[]): void;
+  see(): Seen;
+  /** Every place where `snippet` starts in the text of a block. */
+  find(snippet: string): number[];
+  /** Where the content of each textblock starts and ends, in document order. */
+  textblocks(): { start: number; end: number }[];
+  coords(pos: number): { x: number; top: number; bottom: number };
+  /** Resolves once the timers and the frame that were pending have run. */
+  settle(): Promise<void>;
+  /** For each top-level block, the Loro container ids behind it. */
+  containers(): string[];
+};

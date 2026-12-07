@@ -1,0 +1,521 @@
+// The cursor of the other person: is it drawn where their caret is?
+//
+// Every test of the other files checks this too, each time everyone has
+// received everything (`Room.look`). Here are the places the question names,
+// marked text and list items, and what is on screen while the document and
+// the cursor travel apart.
+import {
+  bold,
+  bothOrders,
+  expect,
+  italic,
+  li,
+  link,
+  p,
+  page,
+  styled,
+  test,
+  ul,
+} from "./people";
+
+const MARKED = () =>
+  page(
+    p("one ", bold("quick"), " brown ", link("fox"), " jumps"),
+    p("over ", bold("the "), styled("bi", "lazy"), italic(" dog")),
+  );
+const LIST = () =>
+  page(
+    p("intro"),
+    ul("first item", li("second item", ul("nested one", "nested two")), ""),
+    p("outro"),
+  );
+
+test.describe("the cursor of the other in marked text", () => {
+  for (const [where, spot, shown] of [
+    ["inside bold text", "qu|ick", "one <b:qu>{A}<b:ick> brown <a:fox> jumps"],
+    [
+      "at the start of bold text",
+      "one |quick",
+      "one {A}<b:quick> brown <a:fox> jumps",
+    ],
+    [
+      "at the end of bold text",
+      "quick| brown",
+      "one <b:quick>{A} brown <a:fox> jumps",
+    ],
+    ["inside a link", "f|ox", "one <b:quick> brown <a:f>{A}<a:ox> jumps"],
+    [
+      "at the end of a link",
+      "fox| jumps",
+      "one <b:quick> brown <a:fox>{A} jumps",
+    ],
+  ] as const) {
+    bothOrders(where, async (open) => {
+      const room = await open(MARKED());
+      const [a] = room.people;
+      await a.caret(spot);
+      await room.shows("then", {
+        B: [shown, "over <b:the ><bi:lazy><i: dog>"],
+      });
+    });
+  }
+
+  bothOrders("where one mark ends and another starts", async (open) => {
+    const room = await open(MARKED());
+    const [a] = room.people;
+    await a.caret("the |lazy");
+    await room.shows("then", {
+      B: [
+        "one <b:quick> brown <a:fox> jumps",
+        "over <b:the >{A}<bi:lazy><i: dog>",
+      ],
+    });
+  });
+
+  bothOrders("a selection over text with several marks", async (open) => {
+    const room = await open(MARKED());
+    const [a] = room.people;
+    await a.select("over t[he lazy d]og");
+    await room.shows("then", {
+      B: [
+        "one <b:quick> brown <a:fox> jumps",
+        "over <b:t>{A[<b:he ><bi:lazy><i: d>]}{A}<i:og>",
+      ],
+    });
+  });
+
+  bothOrders("a selection made from its end", async (open) => {
+    const room = await open(MARKED());
+    const [a] = room.people;
+    await a.select("one qu[ick bro]wn", true);
+    await room.shows("then", {
+      B: [
+        "one <b:qu>{A}{A[<b:ick> bro]}wn <a:fox> jumps",
+        "over <b:the ><bi:lazy><i: dog>",
+      ],
+    });
+  });
+
+  bothOrders(
+    "it follows the other while they type in bold text",
+    async (open) => {
+      const room = await open(MARKED());
+      const [a, b] = room.people;
+      await a.caret("qu|ick");
+      await b.caret("lazy| dog");
+      for (const [letter, shown] of [
+        ["x", "one <b:qux>{A}<b:ick> brown <a:fox> jumps"],
+        ["y", "one <b:quxy>{A}<b:ick> brown <a:fox> jumps"],
+        ["z", "one <b:quxyz>{A}<b:ick> brown <a:fox> jumps"],
+      ]) {
+        await a.type(letter);
+        await room.shows(`A has typed ${letter}`, {
+          B: [shown, "over <b:the ><bi:lazy><i: dog>"],
+        });
+      }
+    },
+  );
+
+  bothOrders("it stays on its text when I type before it", async (open) => {
+    const room = await open(MARKED());
+    const [a, b] = room.people;
+    await a.caret("qu|ick");
+    await room.sync();
+    await b.caret("on|e");
+    await b.type("BBB");
+    await room.shows("B has typed", {
+      B: [
+        "onBBBe <b:qu>{A}<b:ick> brown <a:fox> jumps",
+        "over <b:the ><bi:lazy><i: dog>",
+      ],
+    });
+  });
+
+  bothOrders(
+    "it stays on its text when I mark the text around it",
+    async (open) => {
+      const room = await open(MARKED());
+      const [a, b] = room.people;
+      await a.caret("bro|wn");
+      await room.sync();
+      await b.select("quick [brown] fox");
+      await b.press("Mod+i");
+      await room.shows("B has made the word italic", {
+        B: [
+          "one <b:quick> <i:bro>{A}<i:wn> <a:fox> jumps",
+          "over <b:the ><bi:lazy><i: dog>",
+        ],
+      });
+    },
+  );
+});
+
+test.describe("the cursor of the other in list items", () => {
+  for (const [where, block, edge, shown] of [
+    [
+      "at the start of an item",
+      1,
+      "start",
+      [
+        "intro",
+        "- {A}first item",
+        "- second item",
+        "  - nested one",
+        "  - nested two",
+        "- ",
+        "outro",
+      ],
+    ],
+    [
+      "at the end of an item",
+      1,
+      "end",
+      [
+        "intro",
+        "- first item{A}",
+        "- second item",
+        "  - nested one",
+        "  - nested two",
+        "- ",
+        "outro",
+      ],
+    ],
+    [
+      "at the end of an item that holds a list",
+      2,
+      "end",
+      [
+        "intro",
+        "- first item",
+        "- second item{A}",
+        "  - nested one",
+        "  - nested two",
+        "- ",
+        "outro",
+      ],
+    ],
+    [
+      "at the start of a nested item",
+      3,
+      "start",
+      [
+        "intro",
+        "- first item",
+        "- second item",
+        "  - {A}nested one",
+        "  - nested two",
+        "- ",
+        "outro",
+      ],
+    ],
+    [
+      "at the end of the last nested item",
+      4,
+      "end",
+      [
+        "intro",
+        "- first item",
+        "- second item",
+        "  - nested one",
+        "  - nested two{A}",
+        "- ",
+        "outro",
+      ],
+    ],
+    [
+      "in an empty item",
+      5,
+      "start",
+      [
+        "intro",
+        "- first item",
+        "- second item",
+        "  - nested one",
+        "  - nested two",
+        "- {A}",
+        "outro",
+      ],
+    ],
+  ] as const) {
+    bothOrders(where, async (open) => {
+      const room = await open(LIST());
+      const [a] = room.people;
+      await a.caretInBlock(block, edge);
+      await room.shows("then", { B: [...shown] });
+    });
+  }
+
+  bothOrders("a selection over two items", async (open) => {
+    const room = await open(LIST());
+    const [a] = room.people;
+    await a.caret("second |item");
+    // To the end of the item, into the next one, and three letters on.
+    await a.press("Shift+ArrowRight", 8);
+    await room.shows("then", {
+      B: [
+        "intro",
+        "- first item",
+        "- second {A[item]}",
+        "  - {A[nes]}{A}ted one",
+        "  - nested two",
+        "- ",
+        "outro",
+      ],
+    });
+  });
+
+  bothOrders(
+    "it follows the other through Enter, Tab and Shift+Tab",
+    async (open) => {
+      const room = await open(LIST());
+      const [a] = room.people;
+      await a.caretInBlock(1, "end");
+      await a.press("Enter");
+      await a.type("new");
+      await room.shows("Enter, and typing", {
+        B: [
+          "intro",
+          "- first item",
+          "- new{A}",
+          "- second item",
+          "  - nested one",
+          "  - nested two",
+          "- ",
+          "outro",
+        ],
+      });
+      await a.press("Tab");
+      await room.shows("Tab", {
+        B: [
+          "intro",
+          "- first item",
+          "  - new{A}",
+          "- second item",
+          "  - nested one",
+          "  - nested two",
+          "- ",
+          "outro",
+        ],
+      });
+      await a.press("Shift+Tab");
+      await room.shows("Shift+Tab", {
+        B: [
+          "intro",
+          "- first item",
+          "- new{A}",
+          "- second item",
+          "  - nested one",
+          "  - nested two",
+          "- ",
+          "outro",
+        ],
+      });
+    },
+  );
+
+  bothOrders(
+    "it stays on its text when I indent the item it is in",
+    async (open) => {
+      const room = await open(LIST());
+      const [a, b] = room.people;
+      await a.caret("nested t|wo");
+      await room.sync();
+      await b.caret("nested two|");
+      await b.press("Shift+Tab");
+      await room.shows("B has pressed Shift+Tab", {
+        B: [
+          "intro",
+          "- first item",
+          "- second item",
+          "  - nested one",
+          "- nested t{A}wo",
+          "- ",
+          "outro",
+        ],
+      });
+      await b.press("Tab");
+      await room.shows("B has pressed Tab", {
+        B: [
+          "intro",
+          "- first item",
+          "- second item",
+          "  - nested one",
+          "  - nested t{A}wo",
+          "- ",
+          "outro",
+        ],
+      });
+    },
+  );
+});
+
+// The document and the cursors do not travel together: each can arrive
+// before the other.
+test.describe("while the document and the cursor travel apart", () => {
+  bothOrders(
+    "the typing arrives before the cursor: the cursor is already after it",
+    async (open) => {
+      const room = await open(MARKED());
+      const [a, b] = room.people;
+      await a.caret("qu|ick");
+      await room.sync();
+      await a.type("AAA");
+      await room.deliver(a, b, { what: "doc" });
+      expect(await room.look("B has the typing", false)).toEqual([]);
+      // The cursor B has is bound to the letter after the caret.
+      expect(await b.others()).toEqual([
+        "one <b:quAAA>{A}<b:ick> brown <a:fox> jumps",
+        "over <b:the ><bi:lazy><i: dog>",
+      ]);
+      await room.shows("B has the cursor too", {
+        B: [
+          "one <b:quAAA>{A}<b:ick> brown <a:fox> jumps",
+          "over <b:the ><bi:lazy><i: dog>",
+        ],
+      });
+    },
+  );
+
+  bothOrders(
+    "the cursor arrives before the typing it stands on",
+    async (open) => {
+      const room = await open(MARKED());
+      const [a, b] = room.people;
+      await a.caret("qu|ick");
+      await room.sync();
+      await a.type("AAA");
+      await room.deliver(a, b, { what: "presence" });
+      expect(await room.look("B has the cursor", false)).toEqual([]);
+      expect(await b.others()).toEqual([
+        "one <b:qu>{A}<b:ick> brown <a:fox> jumps",
+        "over <b:the ><bi:lazy><i: dog>",
+      ]);
+      await room.shows("B has the typing too", {
+        B: [
+          "one <b:quAAA>{A}<b:ick> brown <a:fox> jumps",
+          "over <b:the ><bi:lazy><i: dog>",
+        ],
+      });
+    },
+  );
+
+  bothOrders(
+    "the cursor arrives before the new item it stands in: it is not drawn until the item is there",
+    async (open) => {
+      const room = await open(LIST());
+      const [a, b] = room.people;
+      await a.caretInBlock(1, "end");
+      await room.sync();
+      await a.press("Enter");
+      await a.type("new");
+      await room.deliver(a, b, { what: "presence" });
+      expect(await room.look("B has the cursor", false)).toEqual([]);
+      // Not at the start of the document, where A is not.
+      expect(await b.others()).toEqual([
+        "intro",
+        "- first item",
+        "- second item",
+        "  - nested one",
+        "  - nested two",
+        "- ",
+        "outro",
+      ]);
+      await room.shows("B has the item too", {
+        B: [
+          "intro",
+          "- first item",
+          "- new{A}",
+          "- second item",
+          "  - nested one",
+          "  - nested two",
+          "- ",
+          "outro",
+        ],
+      });
+    },
+  );
+});
+
+// A person whose caret has not moved has nothing to say about it. What they
+// send when the character under someone else's cursor is deleted must not
+// put their own cursor somewhere else, not even for a moment.
+test.describe("a cursor is only ever drawn where its owner's caret is", () => {
+  bothOrders(
+    "after the character under the other's cursor was deleted",
+    async (open) => {
+      const room = await open(
+        page(p("one quick brown fox"), p("second paragraph")),
+      );
+      const [a, b] = room.people;
+      await a.caret("one| quick");
+      await b.caret("second paragraph|");
+      await room.sync();
+      await b.press("Backspace");
+      // A has the deletion, and still the cursor B had before it.
+      await room.deliver(b, a, { what: "doc" });
+      const steps = await room.cursorSteps(a, b);
+      for (const seen of steps) {
+        expect(seen).toEqual(["one{A} quick brown fox", "second paragrap"]);
+      }
+      await room.shows("then", {
+        A: ["one quick brown fox", "second paragrap{B}"],
+        B: ["one{A} quick brown fox", "second paragrap"],
+      });
+    },
+  );
+
+  bothOrders(
+    "after an Enter in the block the other's cursor is in",
+    async (open) => {
+      const room = await open(
+        page(p("one quick brown fox"), p("second paragraph")),
+      );
+      const [a, b] = room.people;
+      await a.caret("quick| brown");
+      await b.caret("brown| fox");
+      await room.sync();
+      await a.press("Enter");
+      await room.deliver(a, b);
+      await b.type("B");
+      await room.deliver(b, a, { what: "doc" });
+      const steps = await room.cursorSteps(a, b);
+      for (const seen of steps) {
+        expect(seen).toEqual([
+          "one quick",
+          "{A} brownB fox",
+          "second paragraph",
+        ]);
+      }
+      await room.shows("then", {
+        A: ["one quick", " brownB{B} fox", "second paragraph"],
+        B: ["one quick", "{A} brownB fox", "second paragraph"],
+      });
+    },
+  );
+
+  bothOrders(
+    "after the other deleted the blocks my caret was in",
+    async (open) => {
+      const room = await open(
+        page(p("one quick brown fox"), p("second paragraph"), p("third")),
+      );
+      const [a, b] = room.people;
+      await a.caret("thi|rd");
+      await room.sync();
+      await b.select("[second paragraph]");
+      await b.press("Shift+ArrowRight", 6);
+      expect(await b.mine()).toEqual([
+        "one quick brown fox",
+        "[second paragraph",
+        "third]",
+      ]);
+      // A has seen this selection.
+      await room.sync();
+      await b.press("Backspace");
+      await room.shows("B has deleted two paragraphs", {
+        A: ["one quick brown fox", "{B}"],
+        B: ["one quick brown fox", "{A}"],
+      });
+    },
+  );
+});

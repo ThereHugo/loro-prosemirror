@@ -19,6 +19,9 @@ public/css/main.css
 # Coverage reports
 coverage
 
+# Browser tests
+test-results
+
 # API keys and secrets
 .env
 
