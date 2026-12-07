@@ -503,7 +503,7 @@ export function locateStableCaret(
  * or a list, the position of `index` in it; for a node, the start of its
  * content. Null when the container is not in the document any more.
  */
-function positionInContainer(
+export function positionInContainer(
   containerId: ContainerID,
   index: number,
   doc: LoroDocType,

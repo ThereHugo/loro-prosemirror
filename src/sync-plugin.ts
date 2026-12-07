@@ -1,4 +1,4 @@
-import type { Cursor, LoroEventBatch, LoroMap } from "loro-crdt";
+import type { ContainerID, Cursor, LoroEventBatch, LoroMap } from "loro-crdt";
 import { Fragment, type Node, Slice } from "prosemirror-model";
 import {
   type EditorState,
@@ -14,6 +14,7 @@ import {
   convertPmSelectionToStableCarets,
   locateCursor,
   locateStableCaret,
+  positionInContainer,
   type StableCaret,
 } from "./cursor/common";
 import {
@@ -511,12 +512,16 @@ function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
     // the selection back where it was before the change. A redo has no such
     // place to go back to: what it writes is new to the Loro document.
     if (loroUndoPluginKey.getState(editorState)?.isRedoing.current) {
-      const end = endOfChange(
-        editorState.doc,
-        tr.doc,
-        editorState.selection.head,
+      const typed = endOfTextChange(
+        event,
+        state.doc as LoroDocType,
+        mapping,
+        root.id,
       );
-      if (end != null) {
+      const end = typed
+        ? typed.pos
+        : endOfChange(editorState.doc, tr.doc, editorState.selection.head);
+      if (end != null && end >= 0 && end <= tr.doc.content.size) {
         tr.setSelection(Selection.near(tr.doc.resolve(end), -1));
       }
     }
@@ -536,6 +541,49 @@ function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
     type: "non-local-updates",
   });
   view.dispatch(tr);
+}
+
+/**
+ * Where the caret belongs after a redo that changed nothing but the content
+ * of texts: after the last character it wrote or removed, which the event
+ * tells exactly. `pos` is null when it changed only marks: the selection then
+ * stays on its text. Returns null for a redo that changed anything else, such
+ * as a block that was added: `endOfChange` then reads it from the documents.
+ */
+function endOfTextChange(
+  event: LoroEventBatch,
+  doc: LoroDocType,
+  mapping: LoroNodeMapping,
+  rootId: ContainerID,
+): { pos: number | null } | null {
+  let end: number | null = null;
+  for (const { target, diff } of event.events) {
+    if (diff.type !== "text") {
+      return null;
+    }
+    let index = 0;
+    let last: number | null = null;
+    for (const change of diff.diff) {
+      if (change.retain != null) {
+        index += change.retain;
+      } else if (change.insert != null) {
+        index += change.insert.length;
+        last = index;
+      } else {
+        last = index;
+      }
+    }
+    if (last == null) {
+      continue;
+    }
+    const pos = positionInContainer(target, last, doc, mapping, rootId);
+    if (pos == null) {
+      return null;
+    }
+    // The furthest in the document, when the redo wrote at several places.
+    end = Math.max(end ?? 0, pos);
+  }
+  return { pos: end };
 }
 
 /**
@@ -561,9 +609,12 @@ function endOfChange(before: Node, after: Node, caret: number): number | null {
   const overlap = Math.max(0, start - Math.min(end.a, end.b));
   const was = end.a + overlap;
   const now = end.b + overlap;
+  // The same textblocks with the same text, in the same order: no text was
+  // written or removed and no block added. An empty block that was added
+  // shows as one more line.
   if (
-    before.textBetween(start, was, "\n", "\ufffc") ===
-    after.textBetween(start, now, "\n", "\ufffc")
+    before.textBetween(0, before.content.size, "\n", "\ufffc") ===
+    after.textBetween(0, after.content.size, "\n", "\ufffc")
   ) {
     return null;
   }
