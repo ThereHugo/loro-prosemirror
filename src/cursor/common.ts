@@ -22,6 +22,7 @@ import {
   type LoroNodeMapping,
   ROOT_DOC_KEY,
   WEAK_NODE_TO_LORO_CONTAINER_MAPPING,
+  isFillerNode,
 } from "../lib";
 import {
   loroSyncPluginKey,
@@ -340,8 +341,18 @@ function absolutePositionToCursor(
   doc: LoroDocType,
   mapping: LoroNodeMapping,
 ): Cursor | undefined {
-  const caret = stableCaretAt(pmRootNode, anchor, doc, mapping);
-  if (caret.cursor == null && caret.block == null && anchor > 1) {
+  // Bound as upstream binds it, to the character after the caret. This
+  // cursor is sent to other people, who may run upstream's code, and handed
+  // to Loro's UndoManager, which moves the cursors it keeps by the index of
+  // their character: bound to the character before the caret, a cursor would
+  // be carried into what someone else inserts right before that character.
+  const caret = stableCaretAt(pmRootNode, anchor, doc, mapping, "after");
+  if (
+    caret.cursor == null &&
+    caret.block == null &&
+    anchor > 1 &&
+    !isFillerNode(pmRootNode.resolve(anchor).parent)
+  ) {
     console.error("Cannot find the loroNode");
   }
   return caret.cursor;
@@ -352,6 +363,7 @@ function stableCaretAt(
   anchor: number,
   doc: LoroDocType,
   mapping: LoroNodeMapping,
+  bindTo: "before" | "after" = "before",
 ): StableCaret {
   const pos = pmRootNode.resolve(anchor);
   const nodeParent = pos.node(pos.depth);
@@ -371,7 +383,7 @@ function stableCaretAt(
   }
 
   return {
-    cursor: cursorInChildren(children, nodeParent, pos, mapping),
+    cursor: cursorInChildren(children, nodeParent, pos, mapping, bindTo),
     block:
       nodeParent.inlineContent && pos.parentOffset === 0 ? loroId : undefined,
   };
@@ -391,6 +403,7 @@ function cursorInChildren(
   nodeParent: Node,
   pos: ResolvedPos,
   mapping: LoroNodeMapping,
+  bindTo: "before" | "after",
 ): Cursor | undefined {
   if (!nodeParent.inlineContent) {
     // Between two blocks.
@@ -405,6 +418,9 @@ function cursorInChildren(
     if (child instanceof LoroText) {
       const inside = pos.parentOffset - consumed;
       if (inside <= child.length) {
+        if (bindTo === "after") {
+          return child.getCursor(inside);
+        }
         if (inside > 0) {
           // Bound to the character on the left of the caret, on its right
           // side. What someone else inserts at this very place then lands
