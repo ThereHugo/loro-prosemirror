@@ -3,6 +3,7 @@ import { Fragment, type Node, Slice } from "prosemirror-model";
 import {
   type EditorState,
   Plugin,
+  Selection,
   type StateField,
   TextSelection,
   type Transaction,
@@ -11,7 +12,7 @@ import type { EditorView } from "prosemirror-view";
 
 import {
   convertPmSelectionToStableCarets,
-  cursorToAbsolutePosition,
+  locateCursor,
   locateStableCaret,
   type StableCaret,
 } from "./cursor/common";
@@ -505,11 +506,64 @@ function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
     }
   }
 
+  if (event.by === "local") {
+    // An undo or a redo of this editor. After an undo the undo plugin puts
+    // the selection back where it was before the change. A redo has no such
+    // place to go back to: what it writes is new to the Loro document.
+    if (loroUndoPluginKey.getState(editorState)?.isRedoing.current) {
+      const end = endOfChange(
+        editorState.doc,
+        tr.doc,
+        editorState.selection.head,
+      );
+      if (end != null) {
+        tr.setSelection(Selection.near(tr.doc.resolve(end), -1));
+      }
+    }
+  }
+
   tr.setMeta("addToHistory", false);
   tr.setMeta(loroSyncPluginKey, {
     type: "non-local-updates",
   });
   view.dispatch(tr);
+}
+
+/**
+ * Where the caret belongs after a redo: at the end of what the redo changed,
+ * as a position in `after`. Null when it changed no text, only marks or the
+ * way the blocks are nested: the selection then stays on its text.
+ *
+ * `caret` is where the caret was in `before`. It settles a change that can be
+ * read in more than one way: an "a" added to "aa" is the same document
+ * whichever "a" is the new one, and so is an empty paragraph added before or
+ * after a boundary between blocks. The reading that starts or ends at the
+ * caret is the one that happened there.
+ */
+function endOfChange(before: Node, after: Node, caret: number): number | null {
+  const start = before.content.findDiffStart(after.content);
+  const end = before.content.findDiffEnd(after.content);
+  if (start == null || end == null) {
+    return null;
+  }
+  // [start, was) of `before` became [start, now) of `after`. The two ends
+  // were found from the back: where they come before `start`, the change is
+  // next to content like itself, and can be slid back by up to `overlap`.
+  const overlap = Math.max(0, start - Math.min(end.a, end.b));
+  const was = end.a + overlap;
+  const now = end.b + overlap;
+  if (
+    before.textBetween(start, was, "\n", "\ufffc") ===
+    after.textBetween(start, now, "\n", "\ufffc")
+  ) {
+    return null;
+  }
+  for (const slide of [was - caret, start - caret]) {
+    if (slide > 0 && slide <= overlap) {
+      return now - slide;
+    }
+  }
+  return now;
 }
 
 /**
@@ -530,23 +584,20 @@ export function syncCursorsToPmSelection(
   }
 
   const { doc, mapping } = state;
-  const anchorPos = cursorToAbsolutePosition(
+  const anchorPos = locateCursor(
     anchor,
     doc as LoroDocType,
     mapping,
     state.containerId,
-  )[0];
-  const focusPos =
-    focus &&
-    cursorToAbsolutePosition(
-      focus,
-      doc as LoroDocType,
-      mapping,
-      state.containerId,
-    )[0];
+  )?.pos;
   if (anchorPos == null) {
+    // What the cursor was bound to is gone, with the block it was in. The
+    // selection stays where the change that removed it has put it.
     return;
   }
+  const focusPos =
+    focus &&
+    locateCursor(focus, doc as LoroDocType, mapping, state.containerId)?.pos;
 
   // If the cursors are synced faster than the document, then the cursors might
   // be out of bounds. Thus, we need to check if the cursors are out of bounds.

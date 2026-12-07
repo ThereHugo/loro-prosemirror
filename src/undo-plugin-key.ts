@@ -15,4 +15,6 @@ export interface LoroUndoPluginState {
   canUndo: boolean;
   canRedo: boolean;
   isUndoing: { current: boolean };
+  /** True for the time the `redo` command runs the undo manager's redo. */
+  isRedoing: { current: boolean };
 }

@@ -36,6 +36,7 @@ export const LoroUndoPlugin = (props: LoroUndoPluginProps): Plugin => {
           canUndo: undoManager.canUndo(),
           canRedo: undoManager.canRedo(),
           isUndoing: { current: false },
+          isRedoing: { current: false },
         };
       },
       apply: (tr, state, oldEditorState, _newEditorState) => {
@@ -114,11 +115,21 @@ export const LoroUndoPlugin = (props: LoroUndoPluginProps): Plugin => {
           cursors,
         };
       });
-      undoManager.setOnPop((_isUndo, meta, _counterRange) => {
+      undoManager.setOnPop((isUndo, meta, _counterRange) => {
         // After this call, the `onPush` will be called immediately.
         // The immediate `onPush` will contain the inverse operations that undone the effect caused by the current `onPop`
         const loroState = loroSyncPluginKey.getState(view.state);
         if (loroState?.doc == null) {
+          return;
+        }
+        if (
+          !isUndo &&
+          loroUndoPluginKey.getState(view.state)?.isRedoing.current
+        ) {
+          // The cursors kept with a step that was undone are those of the
+          // selection after the undo: they point at where the text that
+          // comes back was not yet. The sync plugin puts the caret at the
+          // end of what a redo brings back.
           return;
         }
 
@@ -182,5 +193,11 @@ export const redo: Command = (state, dispatch): boolean => {
   setTimeout(() => {
     undoState.isUndoing.current = false;
   }, 0);
-  return undoState.undoManager.redo();
+  // The editor is brought to the redone document before `redo` returns.
+  undoState.isRedoing.current = true;
+  try {
+    return undoState.undoManager.redo();
+  } finally {
+    undoState.isRedoing.current = false;
+  }
 };
