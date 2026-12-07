@@ -27,6 +27,7 @@ import {
   ROOT_DOC_KEY,
   safeSetSelection,
   updateLoroToPmState,
+  WEAK_NODE_TO_LORO_CONTAINER_MAPPING,
 } from "./lib";
 import {
   loroSyncPluginKey,
@@ -525,16 +526,27 @@ function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
         tr.setSelection(Selection.near(tr.doc.resolve(end), -1));
       }
     }
-  } else if (editorState.storedMarks && tr.selection.empty) {
+  } else if (
+    editorState.storedMarks &&
+    editorState.selection.empty &&
+    tr.selection.empty
+  ) {
     // The marks switched on or off at the caret, for what is typed next. A
     // transaction that changes the document drops them. What someone else
-    // did is no reason to, as long as the caret is still in the text it was
-    // in: marks are not carried to another block when that text is deleted.
-    const was = tr.mapping.mapResult(editorState.selection.head);
-    if (
-      !was.deleted &&
-      tr.doc.resolve(was.pos).parent === tr.selection.$head.parent
-    ) {
+    // did is no reason to, as long as the caret is still in the block it was
+    // in: marks are not carried to another block when that one is deleted.
+    // The block is known by its container. The range this transaction
+    // replaces says nothing: it can start at the caret, or hold the caret's
+    // block, when neither was changed.
+    const block = WEAK_NODE_TO_LORO_CONTAINER_MAPPING.get(
+      editorState.selection.$head.parent,
+    );
+    // `node` is the same document as `tr.doc`, made of the nodes that are
+    // tied to their containers.
+    const now = WEAK_NODE_TO_LORO_CONTAINER_MAPPING.get(
+      node.resolve(tr.selection.head).parent,
+    );
+    if (block != null && block === now) {
       tr.setStoredMarks(editorState.storedMarks);
     }
   }
