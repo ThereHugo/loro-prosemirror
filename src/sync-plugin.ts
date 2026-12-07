@@ -525,15 +525,18 @@ function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
         tr.setSelection(Selection.near(tr.doc.resolve(end), -1));
       }
     }
-  } else if (
-    editorState.storedMarks &&
-    tr.selection instanceof TextSelection &&
-    tr.selection.empty
-  ) {
+  } else if (editorState.storedMarks && tr.selection.empty) {
     // The marks switched on or off at the caret, for what is typed next. A
-    // transaction that changes the document drops them; what someone else
-    // did is no reason to.
-    tr.setStoredMarks(editorState.storedMarks);
+    // transaction that changes the document drops them. What someone else
+    // did is no reason to, as long as the caret is still in the text it was
+    // in: marks are not carried to another block when that text is deleted.
+    const was = tr.mapping.mapResult(editorState.selection.head);
+    if (
+      !was.deleted &&
+      tr.doc.resolve(was.pos).parent === tr.selection.$head.parent
+    ) {
+      tr.setStoredMarks(editorState.storedMarks);
+    }
   }
 
   tr.setMeta("addToHistory", false);
