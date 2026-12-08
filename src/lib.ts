@@ -11,7 +11,13 @@ import {
   LoroTree,
   type Value,
 } from "loro-crdt";
-import { type Attrs, Mark, Node, Schema } from "prosemirror-model";
+import {
+  type Attrs,
+  Mark,
+  Node,
+  type NodeType,
+  Schema,
+} from "prosemirror-model";
 import { type EditorState, TextSelection } from "prosemirror-state";
 import type { EditorView } from "prosemirror-view";
 
@@ -796,7 +802,7 @@ function eqLoroObjNode(
     const normalizedContent = normalizeNodeContent(node);
     return (
       loroChildren.length === normalizedContent.length &&
-      eqAttrs(getLoroMapAttributes(obj).toJSON(), node.attrs) &&
+      eqAttrs(knownAttrs(getLoroMapAttributes(obj), node.type), node.attrs) &&
       normalizedContent.every((childNode, i) => {
         const loroChild = loroChildren[i];
         if (!("texts" in loroChild)) {
@@ -876,6 +882,21 @@ function eqLoroTextsNodes(texts: LoroText[], nodes: Node[]): boolean {
     offset += text.length;
   }
   return true;
+}
+
+/**
+ * The attributes of a Loro node that the schema has for `type`. Another
+ * version of the app may have written more.
+ */
+function knownAttrs(attrs: LoroMap, type: NodeType): Attrs {
+  const known: { [key: string]: unknown } = {};
+  for (const key of Object.keys(type.spec.attrs ?? {})) {
+    const value = attrs.get(key);
+    if (value !== undefined) {
+      known[key] = value;
+    }
+  }
+  return known;
 }
 
 function eqAttrs(attrs1: Attrs, attrs2: Attrs) {
@@ -1074,14 +1095,18 @@ export function updateLoroMap(
       ? undefined
       : previous;
 
+  let renamedFrom: NodeType | null = null;
   if (!eqNodeName(obj, node)) {
     // The container stays, with its children, when the type of a block
     // changes, so that what someone else is typing in it at the same moment
     // is kept. See `keepsContainerOnRename` for when this is done.
+    const name = obj.get(NODE_NAME_KEY);
+    renamedFrom =
+      typeof name === "string" ? node.type.schema.nodes[name] ?? null : null;
     obj.set(NODE_NAME_KEY, node.type.name);
   }
 
-  updateLoroMapAttributes(obj, node, mapping);
+  updateLoroMapAttributes(obj, node, mapping, renamedFrom);
   updateLoroMapChildren(obj, node, mapping, hint, known);
 }
 
@@ -1109,16 +1134,22 @@ export function getLoroMapAttributes(
   return obj.getOrCreateContainer(ATTRIBUTES_KEY, new LoroMap());
 }
 
+/**
+ * Writes the attributes of `node` to its Loro node. Only the attributes the
+ * schema has for its type are written: another version of the app may have
+ * more, kept in Loro, and this one does not see them. When the block was of
+ * type `renamedFrom` before, the attributes of that type that the new one
+ * does not have are removed.
+ */
 export function updateLoroMapAttributes(
   obj: LoroMap,
   node: Node,
   _mapping: LoroNodeMapping,
+  renamedFrom: NodeType | null = null,
 ): void {
   const attrs = getLoroMapAttributes(obj);
-  const keys = new Set(attrs.keys());
 
-  const pAttrs = node.attrs;
-  for (const [key, value] of Object.entries(pAttrs)) {
+  for (const [key, value] of Object.entries(node.attrs)) {
     if (value !== null) {
       if (!equalityDeep(attrs.get(key), value)) {
         attrs.set(key, value);
@@ -1126,12 +1157,12 @@ export function updateLoroMapAttributes(
     } else {
       attrs.delete(key);
     }
-    keys.delete(key);
   }
 
-  // remove all keys that are no longer in pAttrs
-  for (const key of keys) {
-    attrs.delete(key);
+  for (const key of Object.keys(renamedFrom?.spec.attrs ?? {})) {
+    if (!(key in node.attrs)) {
+      attrs.delete(key);
+    }
   }
 }
 

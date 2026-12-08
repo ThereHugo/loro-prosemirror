@@ -63,11 +63,22 @@ export const schema = new Schema({
 
 /**
  * The schema of a newer version of the app: one more block type, one more
- * inline node and one more mark. Someone on the version above edits the same
- * document without them.
+ * inline node, one more mark, and an `id` on paragraphs and headings. Someone
+ * on the version above edits the same document without them.
  */
 export const newer: Schema = new Schema({
   nodes: schema.spec.nodes
+    .update("paragraph", {
+      ...schema.spec.nodes.get("paragraph"),
+      attrs: { id: { default: null } },
+    })
+    .update("heading", {
+      ...schema.spec.nodes.get("heading"),
+      attrs: {
+        ...schema.spec.nodes.get("heading")!.attrs,
+        id: { default: null },
+      },
+    })
     .addBefore("text", "quote", { group: "block", content: "inline*" })
     .addBefore("text", "tag", {
       group: "inline",
