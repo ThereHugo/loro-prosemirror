@@ -24,4 +24,8 @@ export function configLoroTextStyle(doc: Loro, schema: Schema) {
   LORO_TEXT_STYLE_CACHE.add(doc);
 
   doc.configTextStyle(getLoroTextStyle(schema));
+  // Marks of another version of the app, which this schema does not have,
+  // are kept in the text. Loro needs a style for them when it applies them
+  // again, as an undo of a deletion of their text does.
+  doc.configDefaultTextStyle({ expand: "after" });
 }

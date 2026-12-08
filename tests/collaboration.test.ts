@@ -1195,6 +1195,26 @@ describe("content this schema cannot show", () => {
         });
       });
 
+      it("brings back text under a mark it does not have, with the mark, when it undoes deleting it", () => {
+        const errors = quiet();
+        const [a, b] = underlined();
+        a.dispatch(a.state.tr.delete(1 + 3, 1 + 7));
+        agree(a, b, "after a deleted");
+        expect(b.text).toBe("one");
+        expect(a.undo()).toBe(true);
+        agree(a, b, "after a undid");
+        expect(a.text).toBe("one two");
+        expect(runs(b)).toEqual({
+          type: "paragraph",
+          content: [
+            { type: "text", text: "one " },
+            { type: "text", text: "two", marks: [{ type: "underline" }] },
+          ],
+        });
+        expect(errors).not.toHaveBeenCalled();
+        errors.mockRestore();
+      });
+
       it("gives what it types inside text under a mark it does not have that mark, for the others", () => {
         const [a, b] = underlined();
         a.caretAt(1 + 6); // tw|o

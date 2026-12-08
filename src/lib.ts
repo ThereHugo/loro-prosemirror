@@ -69,6 +69,11 @@ export const WEAK_NODE_TO_LORO_CONTAINER_MAPPING = new WeakMap<
   ContainerID
 >();
 
+/**
+ * Write the editor's document to Loro. Content of Loro that the schema cannot
+ * show is kept only where `mapping` built it: pass the mapping the editor was
+ * built with, not a new one.
+ */
 export function updateLoroToPmState(
   doc: LoroDocType,
   mapping: LoroNodeMapping,
@@ -548,7 +553,10 @@ export function updateLoroText(
   // change would emit style ops on every keystroke. After the text diff above,
   // inserts already inherit the styles configured by `configLoroTextStyle`, so
   // typing, deleting, and plain pastes need no style ops at all.
-  const styles = diffTextStyles(nodes[0].type.schema, obj.toDelta(), content);
+  const styles =
+    nodes.length > 0
+      ? diffTextStyles(nodes[0].type.schema, obj.toDelta(), content)
+      : null;
   if (styles != null) {
     obj.applyDelta(styles);
   }
