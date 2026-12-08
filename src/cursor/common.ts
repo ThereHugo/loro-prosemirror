@@ -152,20 +152,17 @@ export const createCursorPlugin = (
       const updateCursorInfo = () => {
         // This will be called whenever the view is updated
         // We may need to optimize it
-        if (view.isDestroyed) {
-          return;
-        }
         const loroState = loroSyncPluginKey.getState(view.state);
-        const current = localInTurn(store);
+        const current = store.getLocal();
         if (loroState?.doc == null) {
           return;
         }
 
-        let next: CursorPresenceState | null = null;
+        const pmRootNode = view.state.doc;
         if (view.hasFocus()) {
           const selection = getSelection(view.state);
           const { anchor, focus } = convertPmSelectionToCursors(
-            view.state.doc,
+            pmRootNode,
             selection,
             loroState,
           );
@@ -174,13 +171,15 @@ export const createCursorPlugin = (
             !cursorEq(current.anchor, anchor) ||
             !cursorEq(current.focus, focus)
           ) {
-            next = { user: options.user, anchor, focus };
+            store.setLocal({
+              user: options.user,
+              anchor,
+              focus,
+            });
+          } else {
           }
         } else if (current?.focus != null) {
-          next = {};
-        }
-        if (next != null) {
-          setLocalInTurn(store, next);
+          store.setLocal({});
         }
       };
 
@@ -195,7 +194,7 @@ export const createCursorPlugin = (
           view.dom.removeEventListener("focusin", updateCursorInfo);
           view.dom.removeEventListener("focusout", updateCursorInfo);
           unsubscribe();
-          setLocalInTurn(store, {});
+          store.setLocal({});
         },
       };
     },
@@ -203,54 +202,6 @@ export const createCursorPlugin = (
 
   return plugin;
 };
-
-// loro-crdt's ephemeral store orders the states of a peer by the millisecond
-// they were set in, and of two set in the same one a receiver keeps the
-// first. So a store is given at most one state per millisecond, and the
-// latest that was asked for when one had to wait. This is kept for the store
-// and not for the editor: the empty state an editor leaves when it is
-// destroyed waits its turn like any other.
-type Turn = {
-  wroteAt: number;
-  waiting?: CursorPresenceState;
-  timer?: ReturnType<typeof setTimeout>;
-};
-const TURNS = new WeakMap<CursorPresenceStore, Turn>();
-
-function setLocalInTurn(
-  store: CursorPresenceStore,
-  state: CursorPresenceState,
-): void {
-  const turn = TURNS.get(store) ?? { wroteAt: 0 };
-  TURNS.set(store, turn);
-  if (turn.timer == null && Date.now() > turn.wroteAt) {
-    store.setLocal(state);
-    turn.wroteAt = Date.now();
-    return;
-  }
-  turn.waiting = state;
-  const write = () => {
-    if (Date.now() <= turn.wroteAt) {
-      turn.timer = setTimeout(write, 1);
-      return;
-    }
-    turn.timer = undefined;
-    const waiting = turn.waiting;
-    turn.waiting = undefined;
-    if (waiting != null) {
-      store.setLocal(waiting);
-      turn.wroteAt = Date.now();
-    }
-  };
-  turn.timer ??= setTimeout(write, 1);
-}
-
-/** The local state of a store, or the one that is waiting to be set. */
-function localInTurn(
-  store: CursorPresenceStore,
-): CursorPresenceState | undefined {
-  return TURNS.get(store)?.waiting ?? store.getLocal();
-}
 
 function createDecorations(
   state: EditorState,
@@ -489,15 +440,14 @@ function cursorInChildren(
 /**
  * Where a cursor is in the ProseMirror document that `mapping` describes.
  * `exact` is false when what the cursor was bound to is gone (its character
- * or its whole block was deleted): the position is then Loro's best guess,
- * and `update` is the cursor to use from now on.
+ * or its whole block was deleted): the position is then Loro's best guess.
  */
 export function locateCursor(
   cursor: Cursor,
   doc: LoroDocType,
   mapping: LoroNodeMapping,
   rootId?: ContainerID,
-): { pos: number; exact: boolean; update?: Cursor } | null {
+): { pos: number; exact: boolean } | null {
   let found: ReturnType<LoroDocType["getCursorPos"]>;
   try {
     found = doc.getCursorPos(cursor);
@@ -528,7 +478,7 @@ export function locateCursor(
   if (pos == null) {
     return null;
   }
-  return { pos, exact: found.update === undefined, update: found.update };
+  return { pos, exact: found.update === undefined };
 }
 
 /** Where a stable caret is in the document that `mapping` describes. */
