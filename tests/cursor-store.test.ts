@@ -241,4 +241,52 @@ describe("an editor that is destroyed", () => {
       expect(b.seenByOthers()).toBe(10);
     }
   });
+
+  test("without the focus, while a second editor on the same store has it: others still see that one's caret", async () => {
+    const a = await editor();
+    const b = await editor(a.shared, false);
+    a.caretAt(10);
+    await wait(5);
+    expect(a.seenByOthers()).toBe(10);
+    b.destroy();
+    await wait(5);
+    expect(a.seenByOthers()).toBe(10);
+  });
+});
+
+describe("an editor without the focus", () => {
+  test("is updated while a second editor on the same store has the focus: others still see that one's caret", async () => {
+    const a = await editor();
+    const b = await editor(a.shared, false);
+    a.caretAt(10);
+    await wait(5);
+    b.caretAt(3);
+    await wait(5);
+    expect(a.seenByOthers()).toBe(10);
+  });
+});
+
+describe("a store that is destroyed", () => {
+  test("while a caret move waits for its millisecond: nothing is set after", async () => {
+    for (let i = 0; i < TIMES; i++) {
+      const a = await editor();
+      a.caretAt(4);
+      await wait(5);
+      startOfMillisecond();
+      a.caretAt(10);
+      a.caretAt(15);
+      a.shared.store.destroy();
+      const sent = a.shared.sent.length;
+      await wait(5);
+      expect(a.shared.sent.length).toBe(sent);
+    }
+  });
+
+  test("right after its editor: others see no cursor", async () => {
+    await inOneMillisecond(null, (a) => {
+      a.caretAt(10);
+      a.destroy();
+      a.shared.store.destroy();
+    });
+  });
 });

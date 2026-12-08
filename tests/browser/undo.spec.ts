@@ -726,9 +726,10 @@ test.describe("the caret after a redo", () => {
 
   // An Enter at the start of "second" writes the same to Loro as an Enter at
   // the end of the paragraph before it: one empty paragraph between the two.
-  // Only the caret told them apart. Without it the caret goes into the
-  // paragraph the redo added, not to the start of "second" where it was.
-  test("of an Enter at the start of a paragraph, when the caret was put elsewhere after the undo: in the new paragraph", async ({
+  // Where the caret was before the Enter tells them apart, and the undo knew
+  // it: it put the caret back there. The redo goes by that place, wherever
+  // the caret has been put since.
+  test("of an Enter at the start of a paragraph, when the caret was put elsewhere after the undo: at the start of its text", async ({
     open,
   }) => {
     const room = await open(page(p("one quick brown fox"), p("second"), p("")));
@@ -739,9 +740,68 @@ test.describe("the caret after a redo", () => {
     await a.caret("one| quick");
     await a.press("Mod+Shift+z");
     await room.agree("Enter, Mod+z, a click elsewhere, Mod+Shift+z", {
-      A: ["one quick brown fox", "|", "second", ""],
+      A: ["one quick brown fox", "", "|second", ""],
     });
   });
+
+  test("of an Enter at the end of a paragraph, when the caret was put at the start of the next one after the undo: in the new paragraph", async ({
+    open,
+  }) => {
+    const room = await open(TWO());
+    const [a] = room.people;
+    await a.caret("brown fox|");
+    await a.press("Enter");
+    await a.press("Mod+z");
+    await a.caret("|second paragraph");
+    await a.press("Mod+Shift+z");
+    await room.agree("Enter, Mod+z, a click at the next start, Mod+Shift+z", {
+      A: ["one quick brown fox", "|", "second paragraph"],
+    });
+  });
+
+  test("of an Enter at the start of a paragraph, when the caret was put at the end of the one before after the undo: at the start of its text", async ({
+    open,
+  }) => {
+    const room = await open(TWO());
+    const [a] = room.people;
+    await a.caret("|second paragraph");
+    await a.press("Enter");
+    await a.press("Mod+z");
+    await a.caret("brown fox|");
+    await a.press("Mod+Shift+z");
+    await room.agree("Enter, Mod+z, a click at the end before, Mod+Shift+z", {
+      A: ["one quick brown fox", "", "|second paragraph"],
+    });
+  });
+
+  for (const [where, click] of [
+    ["with the caret left where the undo put it", null],
+    ["when the caret was put elsewhere after the undo", "intro|"],
+  ] as const) {
+    test(`of an Enter at the start of a list item, ${where}: at the start of its text`, async ({
+      open,
+    }) => {
+      const room = await open(LIST());
+      const [a] = room.people;
+      await a.caret("|second item");
+      await a.press("Enter");
+      await a.press("Mod+z");
+      if (click) {
+        await a.caret(click);
+      }
+      await a.press("Mod+Shift+z");
+      await room.agree("Enter, Mod+z, Mod+Shift+z", {
+        A: [
+          "intro",
+          "- first item",
+          "- ",
+          "- |second item",
+          "- third item",
+          "outro",
+        ],
+      });
+    });
+  }
 
   test("of letters typed among the same letters, when the caret was put elsewhere after the undo", async ({
     open,
