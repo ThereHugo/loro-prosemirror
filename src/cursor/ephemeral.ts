@@ -69,6 +69,10 @@ export class CursorEphemeralStore extends EphemeralStore<CursorEphemeralStateMap
     // A store that was destroyed sets nothing more, and takes away the state
     // it has: an editor that lives on, or one destroyed a moment before,
     // would otherwise leave others with a cursor that nothing will remove.
+    if (this.destroyed && this.get(this.peer) == null) {
+      // Nothing to take away: an editor that lives on asks at each update.
+      return;
+    }
     if (this.destroyed || isEmpty(state)) {
       this.delete(this.peer);
     } else {
