@@ -370,19 +370,11 @@ export function stableCaretAt(
   bindTo: "before" | "after" = "before",
 ): StableCaret {
   const pos = pmRootNode.resolve(anchor);
-  const nodeParent = pos.node(pos.depth);
+  const nodeParent = pos.parent;
 
-  const loroId =
-    WEAK_NODE_TO_LORO_CONTAINER_MAPPING.get(nodeParent) ??
-    getByValue(mapping, nodeParent);
-  if (!loroId) {
-    return {};
-  }
-
-  const loroMap = doc.getContainerById(loroId);
-  const children =
-    loroMap instanceof LoroMap ? loroMap.get(CHILDREN_KEY) : null;
-  if (!(children instanceof LoroList)) {
+  const loroId = containerOfNodeAt(pos, doc, mapping);
+  const children = loroId ? childrenOf(doc.getContainerById(loroId)) : null;
+  if (!loroId || !children) {
     return {};
   }
 
@@ -391,6 +383,96 @@ export function stableCaretAt(
     block:
       nodeParent.inlineContent && pos.parentOffset === 0 ? loroId : undefined,
   };
+}
+
+/** The list of children of a node's container, read without writing. */
+function childrenOf(container: unknown): LoroList | null {
+  const children =
+    container instanceof LoroMap ? container.get(CHILDREN_KEY) : null;
+  return children instanceof LoroList ? children : null;
+}
+
+/** The container a node was last tied to. */
+function tiedContainer(
+  node: Node,
+  mapping: LoroNodeMapping,
+): ContainerID | undefined {
+  return (
+    WEAK_NODE_TO_LORO_CONTAINER_MAPPING.get(node) ?? getByValue(mapping, node)
+  );
+}
+
+/**
+ * The container of the parent of `$pos`, found down its path from the root.
+ *
+ * A node can be at more than one place in the document as the very same
+ * object: ProseMirror's copy-drag keeps whole blocks as they are, and so can
+ * a command that duplicates a block. Each place has its own container, and the
+ * node itself is tied only to the last one that was written. So at each
+ * level, the node's container is taken from its place among the children of
+ * its parent's container.
+ */
+function containerOfNodeAt(
+  $pos: ResolvedPos,
+  doc: LoroDocType,
+  mapping: LoroNodeMapping,
+): ContainerID | undefined {
+  let id = WEAK_NODE_TO_LORO_CONTAINER_MAPPING.get($pos.node(0));
+  if (id == null) {
+    return tiedContainer($pos.parent, mapping);
+  }
+  for (let d = 0; d < $pos.depth && id != null; d++) {
+    id = childContainer(id, $pos.node(d), $pos.index(d), doc, mapping);
+  }
+  return id;
+}
+
+/** The container of child `index` of `parent`, whose container is `parentId`. */
+function childContainer(
+  parentId: ContainerID,
+  parent: Node,
+  index: number,
+  doc: LoroDocType,
+  mapping: LoroNodeMapping,
+): ContainerID | undefined {
+  const child = parent.child(index);
+  const list = childrenOf(doc.getContainerById(parentId));
+  // Usually each child of a block has the container at the same index.
+  if (list != null && parent.childCount === list.length) {
+    const item = list.get(index);
+    if (isContainer(item) && mapping.get(item.id) === child) {
+      return item.id;
+    }
+  }
+  // Where the node was completed for the schema, or Loro holds what this
+  // schema cannot show: a node at one place is known by its container, if
+  // that container is under this parent.
+  let copies = 0;
+  let before = 0;
+  parent.forEach((node, _offset, i) => {
+    if (node === child) {
+      copies++;
+      before += i < index ? 1 : 0;
+    }
+  });
+  const tied = tiedContainer(child, mapping);
+  if (
+    copies === 1 &&
+    tied != null &&
+    doc.getContainerById(tied)?.parent()?.parent()?.id === parentId
+  ) {
+    return tied;
+  }
+  // A node at several places: the containers of this parent that hold it are
+  // its places, in order.
+  for (const item of list?.toArray() ?? []) {
+    if (isContainer(item) && mapping.get(item.id) === child && before-- === 0) {
+      return item.id;
+    }
+  }
+  // What the node was last tied to, as before this walk: a caret bound there
+  // is better than none.
+  return tied;
 }
 
 function sizeOfMapped(mapped: Node | Node[] | undefined): number {

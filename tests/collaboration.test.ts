@@ -14,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   connect,
+  item,
   p,
   pair,
   random,
@@ -24,6 +25,10 @@ import {
   team,
 } from "./replica";
 import { loroSyncPluginKey, loroUndoPluginKey } from "../src";
+import {
+  convertPmSelectionToCursors,
+  locateCursor,
+} from "../src/cursor/common";
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -689,7 +694,6 @@ describe("while someone else changes the block", () => {
   });
 
   it("keeps the caret in its text when someone types before it inside a list", () => {
-    const item = (text: string) => schema.node("listItem", null, [p(text)]);
     const [a, b] = pair();
     a.fill(
       p("intro"),
@@ -944,7 +948,6 @@ describe("content that the schema refuses", () => {
   });
 
   it("shows one empty item to everyone when two people delete one of the two items of a list each, and writes it when someone types", () => {
-    const item = (text: string) => schema.node("listItem", null, [p(text)]);
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     const [a, b, c] = three();
     a.fill(
@@ -982,6 +985,59 @@ describe("content that the schema refuses", () => {
     }
     expect(errors).not.toHaveBeenCalled();
     errors.mockRestore();
+  });
+
+  // What the schema requires is not written when the page is opened either:
+  // two people who open it at the same moment would each write their own,
+  // and the step would be in the undo history of someone who did nothing.
+  it("writes nothing to Loro, and adds no undo step, when someone opens a page that has no block left", () => {
+    const [a, b] = pair();
+    a.fill(p("one"), p("two"));
+    settle([a, b]);
+    a.dispatch(a.state.tr.delete(0, 5));
+    b.dispatch(b.state.tr.delete(5, 10));
+    settle([a, b]);
+    expect(blocksInLoro(a)).toEqual([]);
+    const page = a.doc.export({ mode: "snapshot" });
+    const c = new Replica("c", 21n, page);
+    const d = new Replica("d", 22n, page);
+    connect([a, c, d]);
+    for (const replica of [c, d]) {
+      expect(replica.state.doc.toJSON()).toEqual({
+        type: "doc",
+        content: [{ type: "paragraph" }],
+      });
+      expect(blocksInLoro(replica)).toEqual([]);
+    }
+    expect(c.undo()).toBe(false);
+    settle([a, c, d]);
+    expect(blocksInLoro(a)).toEqual([]);
+    d.caretAt(1);
+    d.type("hi");
+    settle([a, c, d]);
+    for (const replica of [a, c, d]) {
+      expect(replica.inside()).toEqual([["hi"]]);
+      replica.check("after typing in the paragraph");
+    }
+  });
+
+  it("writes nothing to Loro when someone opens a page whose list has no item left", () => {
+    const [a, b] = pair();
+    a.fill(p("x"), schema.node("bulletList", null, [item("one"), item("two")]));
+    settle([a, b]);
+    a.dispatch(a.state.tr.delete(4, 11));
+    b.dispatch(b.state.tr.delete(11, 18));
+    settle([a, b]);
+    const itemsInLoro = (replica: Replica) =>
+      (blocksInLoro(replica)[1] as { children: unknown[] }).children.length;
+    expect(itemsInLoro(a)).toBe(0);
+    const c = new Replica("c", 21n, a.doc.export({ mode: "snapshot" }));
+    expect(c.state.doc.child(1).toJSON()).toEqual({
+      type: "bulletList",
+      content: [{ type: "listItem", content: [{ type: "paragraph" }] }],
+    });
+    expect(itemsInLoro(c)).toBe(0);
+    expect(c.undo()).toBe(false);
   });
 });
 
@@ -1090,6 +1146,87 @@ describe("moving a block", () => {
       expect(b.text).toBe(moved);
     }
   });
+});
+
+// ProseMirror's copy-drag (Alt-drag) keeps whole blocks as the same node
+// objects, and so can a command that duplicates a block: one node is then at
+// two places of the page, each with its own container.
+describe("a block that is in the page twice as the same node", () => {
+  const orders = [
+    ["a first", 11n, 12n],
+    ["b first", 12n, 11n],
+  ] as const;
+  const twice = (aPeer: bigint, bPeer: bigint): [Replica, Replica] => {
+    const [a, b] = pair(aPeer, bPeer);
+    a.fill(p("hello"));
+    settle([a, b]);
+    const block = a.state.doc.child(0);
+    a.dispatch(a.state.tr.insert(a.state.doc.content.size, block));
+    settle([a, b]);
+    expect(a.state.doc.child(1)).toBe(a.state.doc.child(0));
+    expect(b.text).toBe("hello\nhello");
+    return [a, b];
+  };
+
+  for (const [order, aPeer, bPeer] of orders) {
+    it(`keeps the caret in the copy it is in when the other types in that copy (${order})`, () => {
+      const [a, b] = twice(aPeer, bPeer);
+      a.caretAt(1 + 2); // he|llo, in the first copy
+      b.caretAt(1);
+      b.type("X");
+      a.receive(b, 99);
+      expect(a.text).toBe("Xhello\nhello");
+      expect(a.state.selection.head).toBe(1 + 3);
+      a.type("!");
+      settle([a, b]);
+      expect(b.text).toBe("Xhe!llo\nhello");
+    });
+
+    it(`shows the caret to the other in the copy it is in (${order})`, () => {
+      const [a, b] = twice(aPeer, bPeer);
+      a.caretAt(1 + 2);
+      const sent = convertPmSelectionToCursors(
+        a.state.doc,
+        a.state.selection,
+        loroSyncPluginKey.getState(a.state)!,
+      ).anchor!;
+      const shown = locateCursor(
+        sent,
+        b.doc,
+        loroSyncPluginKey.getState(b.state)!.mapping,
+      );
+      expect(shown?.pos).toBe(1 + 2);
+    });
+
+    it(`keeps the caret in the copy of a list it is in when the other types in that copy (${order})`, () => {
+      const [a, b] = pair(aPeer, bPeer);
+      a.fill(schema.node("bulletList", null, [item("one"), item("two")]));
+      settle([a, b]);
+      const list = a.state.doc.child(0);
+      a.dispatch(a.state.tr.insert(a.state.doc.content.size, list));
+      settle([a, b]);
+      expect(b.text).toBe("one\ntwo\none\ntwo");
+      const two = 1 + 7 + 2; // the start of "two", in the first list
+      a.caretAt(two + 2); // tw|o
+      b.caretAt(two);
+      b.type("X");
+      a.receive(b, 99);
+      expect(a.text).toBe("one\nXtwo\none\ntwo");
+      expect(a.state.selection.head).toBe(two + 3);
+    });
+
+    it(`puts the caret back in the copy it was in on undo (${order})`, () => {
+      const [a, b] = twice(aPeer, bPeer);
+      a.caretAt(1 + 2);
+      a.type("Y");
+      b.caretAt(1);
+      b.type("X");
+      a.receive(b, 99);
+      expect(a.undo()).toBe(true);
+      expect(a.text).toBe("Xhello\nhello");
+      expect(a.state.selection.head).toBe(1 + 3);
+    });
+  }
 });
 
 describe("known limits", () => {
