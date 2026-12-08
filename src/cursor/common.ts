@@ -1,7 +1,6 @@
 import {
   type ContainerID,
   Cursor,
-  isContainer,
   LoroList,
   LoroMap,
   LoroText,
@@ -443,7 +442,7 @@ function childContainer(
   // Usually each child of a block has the container at the same index.
   if (shown != null && parent.childCount === shown.length) {
     const item = shown.get(index);
-    if (isContainer(item) && mapping.get(item.id) === child) {
+    if (item != null && mapping.get(item.id) === child) {
       return item.id;
     }
   }
@@ -468,7 +467,7 @@ function childContainer(
   // A node at several places: the containers of this parent that hold it are
   // its places, in order.
   for (const item of shown?.toArray() ?? []) {
-    if (isContainer(item) && mapping.get(item.id) === child && before-- === 0) {
+    if (mapping.get(item.id) === child && before-- === 0) {
       return item.id;
     }
   }
@@ -505,9 +504,10 @@ function cursorInChildren(
   // A block can hold more than one LoroText: text around an inline node, or
   // the texts two people created in the same empty block.
   let consumed = 0;
-  const all = shown.toArray();
-  for (let i = 0; i < all.length; i++) {
-    const child = all[i];
+  // Read up to the caret only.
+  const count = shown.length;
+  for (let i = 0; i < count; i++) {
+    const child = shown.get(i)!;
     if (child instanceof LoroText) {
       const inside = pos.parentOffset - consumed;
       if (inside <= child.length) {
@@ -527,7 +527,7 @@ function cursorInChildren(
         return child.length > 0 ? child.getCursor(0, -1) : child.getCursor(0);
       }
       consumed += child.length;
-    } else if (isContainer(child)) {
+    } else {
       if (pos.parentOffset <= consumed) {
         // This happens when user selects an image or a horizontal rule
         return children.getCursor(shown.indexInList(i));
@@ -645,12 +645,12 @@ export function positionInContainer(
     const upTo = shown.indexInView(typeof at === "number" ? at : index);
     let offset = 0;
     if (node.inlineContent || node.childCount !== shown.length) {
-      const items = shown.toArray();
-      for (let i = 0; i < Math.min(upTo, items.length); i++) {
-        const item = items[i];
+      const end = Math.min(upTo, shown.length);
+      for (let i = 0; i < end; i++) {
+        const item = shown.get(i);
         if (item instanceof LoroText) {
           offset += item.length;
-        } else if (isContainer(item)) {
+        } else if (item != null) {
           offset += sizeOfMapped(mapping.get(item.id));
         }
       }

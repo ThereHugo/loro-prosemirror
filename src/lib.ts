@@ -150,21 +150,6 @@ function tableOf<V>(
   return table;
 }
 
-/** The write path changed a list of children: keep the ids read from it in step. */
-function childrenSpliced(
-  mapping: LoroNodeMapping,
-  list: LoroList,
-  index: number,
-  removed: number,
-  added: ContainerID[] = [],
-) {
-  const lists = CHILD_IDS.get(mapping);
-  if (lists == null || lists.size === 0) {
-    return;
-  }
-  lists.get(list.id)?.splice(index, removed, ...added);
-}
-
 /**
  * The children of each list of children, for each mapping, that build to
  * nothing with this schema: a block or an inline node of a type it does not
@@ -190,7 +175,7 @@ const HIDDEN_CHILDREN = new WeakMap<
  * made through it keep the ids in `CHILD_IDS` in step.
  */
 export class ChildList {
-  readonly list: LoroChildrenListType;
+  private readonly list: LoroChildrenListType;
   /** The indices in the list of the children not shown, in order. */
   private readonly hiddenAt: number[] = [];
 
@@ -208,16 +193,13 @@ export class ChildList {
     let ids = CHILD_IDS.get(mapping)?.get(list.id);
     if (ids == null || ids.length !== list.length) {
       ids = this.list.toArray().map((child) => child.id);
+      tableOf(CHILD_IDS, mapping).set(list.id, ids);
     }
     ids.forEach((id, index) => {
       if (hidden.has(id)) {
         this.hiddenAt.push(index);
       }
     });
-  }
-
-  get id(): ContainerID {
-    return this.list.id;
   }
 
   get length(): number {
@@ -245,10 +227,9 @@ export class ChildList {
     return index - before;
   }
 
+  /** Undefined past the end: the index in the list is past its end too. */
   get(index: number): LoroMap<LoroNodeContainerType> | LoroText | undefined {
-    return index < this.length
-      ? this.list.get(this.indexInList(index))
-      : undefined;
+    return this.list.get(this.indexInList(index));
   }
 
   toArray(): (LoroMap<LoroNodeContainerType> | LoroText)[] {
@@ -261,29 +242,43 @@ export class ChildList {
   }
 
   delete(index: number, count: number): void {
-    if (this.hiddenAt.length === 0) {
-      this.list.delete(index, count);
-      childrenSpliced(this.mapping, this.list, index, count);
-      return;
-    }
-    for (let k = count - 1; k >= 0; k--) {
-      const at = this.indexInList(index + k);
-      this.list.delete(at, 1);
-      childrenSpliced(this.mapping, this.list, at, 1);
-      this.shiftHidden(at, -1);
+    const at = Array.from({ length: count }, (_, k) =>
+      this.indexInList(index + k),
+    );
+    // From the end, one deletion for each run of children that follow one
+    // another in the list: a single one when none is hidden.
+    for (let end = count; end > 0; ) {
+      let start = end - 1;
+      while (start > 0 && at[start - 1] === at[start] - 1) {
+        start--;
+      }
+      this.list.delete(at[start], end - start);
+      this.spliced(at[start], end - start);
+      this.shiftHidden(at[start], start - end);
+      end = start;
     }
   }
 
   insertContainer<C extends LoroMap | LoroText>(index: number, child: C): C {
     const at = this.indexInList(index);
     const made = this.list.insertContainer(at, child) as C;
-    childrenSpliced(this.mapping, this.list, at, 0, [made.id]);
+    this.spliced(at, 0, [made.id]);
     this.shiftHidden(at, 1);
     return made;
   }
 
+  /** Keep the ids read from the list in step with a change made here. */
+  private spliced(at: number, removed: number, added: ContainerID[] = []) {
+    CHILD_IDS.get(this.mapping)
+      ?.get(this.list.id)
+      ?.splice(at, removed, ...added);
+  }
+
   /** Children were added or removed at `at`. */
   private shiftHidden(at: number, by: number): void {
+    if (this.hiddenAt.length === 0) {
+      return;
+    }
     for (let k = 0; k < this.hiddenAt.length; k++) {
       if (this.hiddenAt[k] >= at) {
         this.hiddenAt[k] += by;
@@ -482,17 +477,8 @@ function createChildrenFromLoro(
   return done();
 }
 
-function childListOf(
-  parentList: ChildList | LoroList,
-  mapping: LoroNodeMapping,
-): ChildList {
-  return parentList instanceof ChildList
-    ? parentList
-    : new ChildList(parentList, mapping);
-}
-
 export function createLoroChild(
-  parentList: ChildList | LoroList,
+  parentList: ChildList,
   pos: number | null,
   nodeOrNodeList: Node | Node[],
   mapping: LoroNodeMapping,
@@ -503,14 +489,13 @@ export function createLoroChild(
 }
 
 export function createLoroText(
-  parentList: ChildList | LoroList,
+  parentList: ChildList,
   pos: number | null,
   nodes: Node[],
   mapping: LoroNodeMapping,
 ): LoroText {
-  const list = childListOf(parentList, mapping);
-  const index = pos ?? list.length;
-  const obj = list.insertContainer(index, new LoroText()).getAttached()!;
+  const index = pos ?? parentList.length;
+  const obj = parentList.insertContainer(index, new LoroText()).getAttached()!;
 
   const delta: Delta<string>[] = nodes.map((node) => ({
     insert: node.text!,
@@ -866,7 +851,7 @@ function groupLoroChildren(
  */
 function eqLoroTextsNodes(texts: LoroText[], nodes: Node[]): boolean {
   const total = texts.reduce((sum, text) => sum + text.length, 0);
-  if (total !== nodes.reduce((sum, node) => sum + node.text!.length, 0)) {
+  if (total !== sizeOfChild(nodes)) {
     return false;
   }
   if (nodes.length === 0) {
@@ -1040,16 +1025,15 @@ function computeChildEqualityFactor(
 }
 
 export function createLoroMap(
-  parentList: ChildList | LoroList,
+  parentList: ChildList,
   pos: number | null,
   node: Node,
   mapping: LoroNodeMapping,
 ): LoroMap {
-  const list = childListOf(parentList, mapping);
-  const index = pos ?? list.length;
-  const obj = list
+  const index = pos ?? parentList.length;
+  const obj = parentList
     .insertContainer(index, new LoroMap())
-    .getAttached()! as unknown as LoroNode;
+    .getAttached()! as LoroNode;
 
   obj.set("nodeName", node.type.name);
 
@@ -1060,7 +1044,7 @@ export function createLoroMap(
     }
   }
 
-  const children = getLoroMapChildren(obj);
+  const children = new ChildList(getLoroMapChildren(obj), mapping);
   normalizeNodeContent(node).forEach((child, _i) =>
     createLoroChild(children, null, child, mapping),
   );

@@ -858,33 +858,44 @@ describe("a sentence among other changes", () => {
 // Reading the list of blocks from Loro costs more than everything else done
 // for a change on a long page. The ids of the blocks are kept instead, and
 // followed through the changes that the editor writes itself.
+/**
+ * `a` receives what `b` sent, counting each read of a list of 50 children or
+ * more meanwhile. Only while receiving: the harness reads the list itself
+ * around each local change.
+ */
+const countLongReads = (a: Replica, b: Replica) => {
+  const toArray = LoroList.prototype.toArray;
+  let receiving = false;
+  let longReads = 0;
+  const spy = vi
+    .spyOn(LoroList.prototype, "toArray")
+    .mockImplementation(function (this: LoroList) {
+      if (receiving && this.length >= 50) {
+        longReads++;
+      }
+      return toArray.call(this);
+    });
+  return {
+    receive() {
+      receiving = true;
+      a.receive(b, 99);
+      receiving = false;
+    },
+    count: () => longReads,
+    restore: () => spy.mockRestore(),
+  };
+};
+
 describe("a long page", () => {
   it("does not read the list of blocks again when someone else types, also after local Enter and deletion", () => {
     const [a, b] = pair();
     a.fill(...Array.from({ length: 60 }, (_, i) => p(`line ${i}`)));
     settle([a, b]);
-    // Counted only while a change is received: the harness reads the list
-    // itself around each local change.
-    const toArray = LoroList.prototype.toArray;
-    let receiving = false;
-    let longReads = 0;
-    const reads = vi
-      .spyOn(LoroList.prototype, "toArray")
-      .mockImplementation(function (this: LoroList) {
-        if (receiving && this.length >= 50) {
-          longReads++;
-        }
-        return toArray.call(this);
-      });
-    const receive = () => {
-      receiving = true;
-      a.receive(b, 99);
-      receiving = false;
-    };
+    const reads = countLongReads(a, b);
 
     b.caretAt(b.carets().at(-1)!);
     b.type("!");
-    receive();
+    reads.receive();
     expect(a.text.endsWith("line 59!")).toBe(true);
 
     // The editor adds a block and removes another: the ids follow.
@@ -893,9 +904,9 @@ describe("a long page", () => {
     const third = a.state.doc.child(0).nodeSize + a.state.doc.child(1).nodeSize;
     a.dispatch(a.state.tr.delete(third, third + a.state.doc.child(2).nodeSize));
     b.type("?");
-    receive();
-    expect(longReads).toBe(0);
-    reads.mockRestore();
+    reads.receive();
+    expect(reads.count()).toBe(0);
+    reads.restore();
 
     expect(a.text.startsWith("line\n 0\nline 2\n")).toBe(true);
     expect(a.text.endsWith("line 59!?")).toBe(true);
@@ -908,9 +919,7 @@ describe("a long page", () => {
 
 describe("a long page with a block this schema does not have", () => {
   it("does not read the list of blocks again when someone else types, also after local Enter and deletion next to that block", () => {
-    const a = new Replica("a", 11n);
-    const b = new Replica("b", 12n, { schema: newer });
-    connect([a, b]);
+    const [a, b] = pair(11n, 12n, { b: { schema: newer } });
     a.fill(...Array.from({ length: 60 }, (_, i) => p(`line ${i}`)));
     settle([a, b]);
     b.dispatch(
@@ -920,22 +929,7 @@ describe("a long page with a block this schema does not have", () => {
       ),
     );
     settle([a, b]);
-    const toArray = LoroList.prototype.toArray;
-    let receiving = false;
-    let longReads = 0;
-    const reads = vi
-      .spyOn(LoroList.prototype, "toArray")
-      .mockImplementation(function (this: LoroList) {
-        if (receiving && this.length >= 50) {
-          longReads++;
-        }
-        return toArray.call(this);
-      });
-    const receive = () => {
-      receiving = true;
-      a.receive(b, 99);
-      receiving = false;
-    };
+    const reads = countLongReads(a, b);
 
     // Enter at the end of the block before the quote, and deletion of the
     // block after it.
@@ -945,9 +939,9 @@ describe("a long page with a block this schema does not have", () => {
     a.dispatch(a.state.tr.delete(third, third + a.state.doc.child(2).nodeSize));
     b.caretAt(b.carets().at(-1)!);
     b.type("!");
-    receive();
-    expect(longReads).toBe(0);
-    reads.mockRestore();
+    reads.receive();
+    expect(reads.count()).toBe(0);
+    reads.restore();
 
     settle([a, b]);
     expect(a.text.startsWith("line 0\n\nline 2\n")).toBe(true);
@@ -1107,12 +1101,8 @@ describe("content this schema cannot show", () => {
     ["the newer version has the lower peer id", 12n, 11n],
   ];
   /** a runs the schema of these tests, b a newer one. */
-  const versions = (ia: bigint, ib: bigint): [Replica, Replica] => {
-    const a = new Replica("a", ia);
-    const b = new Replica("b", ib, { schema: newer });
-    connect([a, b]);
-    return [a, b];
-  };
+  const versions = (ia: bigint, ib: bigint) =>
+    pair(ia, ib, { b: { schema: newer } });
   const agree = (a: Replica, b: Replica, where: string) => {
     settle([a, b]);
     a.check(where);

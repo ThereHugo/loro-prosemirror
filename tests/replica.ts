@@ -122,7 +122,7 @@ type TestView = {
   dispatch(transaction: Transaction): void;
 };
 
-type ReplicaOptions = { from?: Uint8Array; schema?: Schema };
+export type ReplicaOptions = { from?: Uint8Array; schema?: Schema };
 
 export class Replica {
   readonly name: string;
@@ -430,9 +430,13 @@ export const settle = (replicas: Replica[]): void => {
 };
 
 /** Two connected people. */
-export const pair = (aPeer = 11n, bPeer = 12n): [Replica, Replica] => {
-  const a = new Replica("a", aPeer);
-  const b = new Replica("b", bPeer);
+export const pair = (
+  aPeer = 11n,
+  bPeer = 12n,
+  options: { a?: ReplicaOptions; b?: ReplicaOptions } = {},
+): [Replica, Replica] => {
+  const a = new Replica("a", aPeer, options.a);
+  const b = new Replica("b", bPeer, options.b);
   connect([a, b]);
   return [a, b];
 };
