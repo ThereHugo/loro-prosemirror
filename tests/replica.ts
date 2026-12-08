@@ -64,6 +64,9 @@ export const schema = new Schema({
 export const p = (text: string): Node =>
   schema.node("paragraph", null, text ? [schema.text(text)] : []);
 
+export const item = (text: string): Node =>
+  schema.node("listItem", null, [p(text)]);
+
 /** A small seeded generator, so that a failing run can be replayed. */
 export const random = (seed: number) => {
   let state = seed >>> 0;
@@ -189,9 +192,16 @@ export class Replica {
     );
     const has = this.containers();
     let allowed = this.moving ? 1 : 0;
-    this.view.state.doc.forEach((block, _offset, index) => {
+    const { doc } = this.view.state;
+    doc.forEach((block, _offset, index) => {
       const was = before.get(block);
       if (was === undefined) {
+        return;
+      }
+      // A block can be in the page more than once as the same node, as
+      // after a copy-drag: one of its places keeps the container.
+      if (has.some((id, i) => id === was && doc.child(i) === block)) {
+        this.kept++;
         return;
       }
       if (has[index] !== was) {
@@ -384,9 +394,9 @@ export const settle = (replicas: Replica[]): void => {
 };
 
 /** Two connected people. */
-export const pair = (): [Replica, Replica] => {
-  const a = new Replica("a", 11n);
-  const b = new Replica("b", 12n);
+export const pair = (aPeer = 11n, bPeer = 12n): [Replica, Replica] => {
+  const a = new Replica("a", aPeer);
+  const b = new Replica("b", bPeer);
   connect([a, b]);
   return [a, b];
 };
