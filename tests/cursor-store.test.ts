@@ -46,17 +46,33 @@ type PluginView = {
   destroy?: () => void;
 };
 
-async function editor() {
+/** The Loro document, the cursor store and what the store sent. */
+type Shared = {
+  doc: LoroDocType;
+  store: CursorEphemeralStore;
+  sent: Uint8Array[];
+};
+
+function share(): Shared {
   const doc = new LoroDoc() as LoroDocType;
   doc.setPeerId(7n);
   const store = new CursorEphemeralStore(doc.peerIdStr, 60_000);
   const sent: Uint8Array[] = [];
   store.subscribeLocalUpdates((update) => sent.push(update));
+  return { doc, store, sent };
+}
+
+/**
+ * An editor. Given what another one was made with, it is a second editor of
+ * the same person on the same document and the same cursor store, as when an
+ * application takes an editor down and puts a new one up.
+ */
+async function editor(shared?: Shared, focused = true) {
+  const { doc, store, sent } = shared ?? share();
   const sync = LoroSyncPlugin({ doc });
   const cursor = LoroEphemeralCursorPlugin(store, {
     user: { name: "A", color: "red" },
   });
-  let focused = true;
   const dom = new EventTarget();
   let pluginViews: PluginView[] = [];
   const view = {
@@ -82,16 +98,21 @@ async function editor() {
     sync.spec.view!(view as unknown as EditorView),
     cursor.spec.view!(view as unknown as EditorView),
   ];
-  // The sync plugin reads the Loro document from a timer. It is empty: the
-  // text is written through the editor.
+  // The sync plugin reads the Loro document from a timer. A new document is
+  // empty: the text is written through the editor.
   await wait(20);
-  view.dispatch(view.state.tr.insertText(TEXT, 1));
-  await wait(5);
+  if (!shared) {
+    view.dispatch(view.state.tr.insertText(TEXT, 1));
+    await wait(5);
+  }
   expect(view.state.doc.textContent).toBe(TEXT);
 
   return {
-    doc,
-    sent,
+    shared: { doc, store, sent },
+    focus: () => {
+      focused = true;
+      dom.dispatchEvent(new Event("focusin"));
+    },
     caretAt: (pos: number) =>
       view.dispatch(
         view.state.tr.setSelection(TextSelection.create(view.state.doc, pos)),
@@ -205,6 +226,39 @@ describe("an editor that is destroyed", () => {
       a.destroy();
       await wait(5);
       expect(a.seenByOthers()).toBe(null);
+    }
+  });
+
+  // An application that takes an editor down and puts a new one up gives
+  // both the same store.
+  test("right before a second editor on the same store takes the focus: others see its caret", async () => {
+    for (let i = 0; i < TIMES; i++) {
+      const a = await editor();
+      const b = await editor(a.shared, false);
+      a.caretAt(4);
+      b.caretAt(10);
+      await wait(5);
+      startOfMillisecond();
+      a.destroy();
+      b.focus();
+      await wait(5);
+      expect(b.seenByOthers()).toBe(10);
+    }
+  });
+
+  test("right after a caret move, and before a second editor on the same store takes the focus: others see its caret", async () => {
+    for (let i = 0; i < TIMES; i++) {
+      const a = await editor();
+      const b = await editor(a.shared, false);
+      a.caretAt(4);
+      b.caretAt(10);
+      await wait(5);
+      startOfMillisecond();
+      a.caretAt(15);
+      a.destroy();
+      b.focus();
+      await wait(5);
+      expect(b.seenByOthers()).toBe(10);
     }
   });
 });
