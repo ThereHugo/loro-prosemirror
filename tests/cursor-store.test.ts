@@ -166,6 +166,10 @@ describe("cursor states set with no pause between them", () => {
     });
   });
 
+  // Others end there without the rule too, as they keep the first state. What
+  // this needs is that the plugin compares a new selection with the state
+  // that waits, not with the one that was set: otherwise it sets nothing for
+  // the third move, and the second goes out after the first.
   test("a caret move, then the caret back where it was: others end there", async () => {
     await inOneMillisecond(10, (a) => {
       a.caretAt(10);

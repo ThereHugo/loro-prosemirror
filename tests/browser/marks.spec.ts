@@ -388,6 +388,8 @@ test.describe("a mark switched on at an empty caret, then typing", () => {
     },
   );
 
+  // This one passed before the marks were tied to the caret's block as well:
+  // it is here so that the pair stays whole.
   bothOrders(
     "when the other deletes the character right before the caret",
     async (open) => {

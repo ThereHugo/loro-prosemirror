@@ -149,6 +149,16 @@ export const createCursorPlugin = (
         }
       };
 
+      // What this editor last set as the local state. Several editors can
+      // share a store, and only the one that has the focus sets it: an
+      // editor clears a state only when it is its own.
+      let own: Pick<CursorPresenceState, "anchor" | "focus"> | null = null;
+      const isOwn = (state?: CursorPresenceState) =>
+        own != null &&
+        state != null &&
+        cursorEq(state.anchor, own.anchor) &&
+        cursorEq(state.focus, own.focus);
+
       const updateCursorInfo = () => {
         // This will be called whenever the view is updated
         // We may need to optimize it
@@ -178,8 +188,10 @@ export const createCursorPlugin = (
             });
           } else {
           }
-        } else if (current?.focus != null) {
+          own = { anchor, focus };
+        } else if (current?.focus != null && isOwn(current)) {
           store.setLocal({});
+          own = null;
         }
       };
 
@@ -194,7 +206,9 @@ export const createCursorPlugin = (
           view.dom.removeEventListener("focusin", updateCursorInfo);
           view.dom.removeEventListener("focusout", updateCursorInfo);
           unsubscribe();
-          store.setLocal({});
+          if (isOwn(store.getLocal())) {
+            store.setLocal({});
+          }
         },
       };
     },
