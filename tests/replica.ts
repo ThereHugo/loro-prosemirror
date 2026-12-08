@@ -125,12 +125,13 @@ export class Replica {
    * `peer` is the Loro peer id. Loro orders what two people insert at one
    * place by it, so a run only replays when it is fixed. Not 1: that is the
    * peer that wrote the first paragraph. Timers must be faked (`vi`).
+   * `from` is the document to open, by default one empty paragraph.
    */
-  constructor(name: string, peer: bigint) {
+  constructor(name: string, peer: bigint, from: Uint8Array = base()) {
     this.name = name;
     this.doc = new LoroDoc() as LoroDocType;
     this.doc.setPeerId(peer);
-    this.doc.import(base());
+    this.doc.import(from);
     const sync = LoroSyncPlugin({ doc: this.doc });
     const history = LoroUndoPlugin({
       doc: this.doc,

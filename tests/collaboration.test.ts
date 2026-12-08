@@ -986,6 +986,59 @@ describe("content that the schema refuses", () => {
     expect(errors).not.toHaveBeenCalled();
     errors.mockRestore();
   });
+
+  // What the schema requires is not written when the page is opened either:
+  // two people who open it at the same moment would each write their own,
+  // and the step would be in the undo history of someone who did nothing.
+  it("writes nothing to Loro, and adds no undo step, when someone opens a page that has no block left", () => {
+    const [a, b] = pair();
+    a.fill(p("one"), p("two"));
+    settle([a, b]);
+    a.dispatch(a.state.tr.delete(0, 5));
+    b.dispatch(b.state.tr.delete(5, 10));
+    settle([a, b]);
+    expect(blocksInLoro(a)).toEqual([]);
+    const page = a.doc.export({ mode: "snapshot" });
+    const c = new Replica("c", 21n, page);
+    const d = new Replica("d", 22n, page);
+    connect([a, c, d]);
+    for (const replica of [c, d]) {
+      expect(replica.state.doc.toJSON()).toEqual({
+        type: "doc",
+        content: [{ type: "paragraph" }],
+      });
+      expect(blocksInLoro(replica)).toEqual([]);
+    }
+    expect(c.undo()).toBe(false);
+    settle([a, c, d]);
+    expect(blocksInLoro(a)).toEqual([]);
+    d.caretAt(1);
+    d.type("hi");
+    settle([a, c, d]);
+    for (const replica of [a, c, d]) {
+      expect(replica.inside()).toEqual([["hi"]]);
+      replica.check("after typing in the paragraph");
+    }
+  });
+
+  it("writes nothing to Loro when someone opens a page whose list has no item left", () => {
+    const [a, b] = pair();
+    a.fill(p("x"), schema.node("bulletList", null, [item("one"), item("two")]));
+    settle([a, b]);
+    a.dispatch(a.state.tr.delete(4, 11));
+    b.dispatch(b.state.tr.delete(11, 18));
+    settle([a, b]);
+    const itemsInLoro = (replica: Replica) =>
+      (blocksInLoro(replica)[1] as { children: unknown[] }).children.length;
+    expect(itemsInLoro(a)).toBe(0);
+    const c = new Replica("c", 21n, a.doc.export({ mode: "snapshot" }));
+    expect(c.state.doc.child(1).toJSON()).toEqual({
+      type: "bulletList",
+      content: [{ type: "listItem", content: [{ type: "paragraph" }] }],
+    });
+    expect(itemsInLoro(c)).toBe(0);
+    expect(c.undo()).toBe(false);
+  });
 });
 
 describe("undo", () => {
