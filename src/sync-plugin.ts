@@ -96,6 +96,12 @@ export const LoroSyncPlugin = (props: LoroSyncPluginProps): Plugin => {
               origin: "sys:init",
               timestamp: Date.now(),
             });
+            // The editor now shows what the Loro document holds: tie the
+            // editor's nodes to their containers before the "doc-changed"
+            // transaction that follows compares the two. What the schema
+            // required and Loro does not hold is then not written: opening
+            // a page is not a change to it (see `FILLED_NODES`).
+            adoptEditorNodes(rootOf(state), newEditorState.doc, state.mapping);
             break;
           case "non-local-updates":
             // The editor now shows what the Loro document holds. The mapping
@@ -209,11 +215,6 @@ function init(view: EditorView) {
       state: { mapping, docSubscription, snapshot: null },
     });
     view.dispatch(tr);
-    const synced = loroSyncPluginKey.getState(view.state);
-    if (synced) {
-      adoptEditorNodes(innerDoc, view.state.doc, synced.mapping);
-      rememberSelection(synced, view.state);
-    }
   }
 }
 
