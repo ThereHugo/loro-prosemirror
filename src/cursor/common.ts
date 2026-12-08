@@ -438,16 +438,17 @@ function childContainer(
 ): ContainerID | undefined {
   const child = parent.child(index);
   const list = childrenOf(doc.getContainerById(parentId));
+  // The children the editor shows: without those this schema cannot show.
+  const shown = list != null ? new ChildList(list, mapping) : null;
   // Usually each child of a block has the container at the same index.
-  if (list != null && parent.childCount === list.length) {
-    const item = list.get(index);
+  if (shown != null && parent.childCount === shown.length) {
+    const item = shown.get(index);
     if (isContainer(item) && mapping.get(item.id) === child) {
       return item.id;
     }
   }
-  // Where the node was completed for the schema, or Loro holds what this
-  // schema cannot show: a node at one place is known by its container, if
-  // that container is under this parent.
+  // Where the node was completed for the schema: a node at one place is
+  // known by its container, if that container is under this parent.
   let copies = 0;
   let before = 0;
   parent.forEach((node, _offset, i) => {
@@ -466,7 +467,7 @@ function childContainer(
   }
   // A node at several places: the containers of this parent that hold it are
   // its places, in order.
-  for (const item of list?.toArray() ?? []) {
+  for (const item of shown?.toArray() ?? []) {
     if (isContainer(item) && mapping.get(item.id) === child && before-- === 0) {
       return item.id;
     }
