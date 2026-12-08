@@ -853,9 +853,60 @@ test.describe("the caret after a redo", () => {
   );
 
   // loro-crdt 1.20.0 passes over a redo step that would change nothing and
-  // does the next one. The caret goes by the step that is done.
+  // does the next one. The place kept with the step that was passed over is
+  // not that of the step that is done: the caret then goes by where it is.
   bothOrders(
-    "that passes over a step the other made void: by the step that is done",
+    "that passes over a step the other made void: by the caret as it is, not by the place of that step",
+    async (open) => {
+      const room = await open(TWO());
+      const [a, b] = room.people;
+      // Selected backward, so that the place kept with the deletion is
+      // before the "x" and is still there when the other has deleted it.
+      await a.select("brown fo[x]", true);
+      await a.press("Backspace");
+      await a.wait(1300);
+      await a.caret("|second paragraph");
+      await a.press("Enter");
+      await a.press("Mod+z", 2);
+      await room.sync();
+      await b.select("brown fo[x]");
+      await b.press("Backspace");
+      await room.sync();
+      await a.caret("|second paragraph");
+      await a.press("Mod+Shift+z");
+      await room.agree("Mod+Shift+z, which passes over the deletion", {
+        A: ["one quick brown fo", "", "|second paragraph"],
+      });
+    },
+  );
+
+  bothOrders(
+    "that passes over a step the other made void, a letter typed at once after it: the letter is at the caret",
+    async (open) => {
+      const room = await open(TWO());
+      const [a, b] = room.people;
+      await a.select("brown fo[x]", true);
+      await a.press("Backspace");
+      await a.wait(1300);
+      await a.caret("|second paragraph");
+      await a.press("Enter");
+      await a.press("Mod+z", 2);
+      await room.sync();
+      await b.select("brown fo[x]");
+      await b.press("Backspace");
+      await room.sync();
+      await a.caret("|second paragraph");
+      await a.burst("Mod+Shift+z", "q");
+      await room.agree("Mod+Shift+z and q at once", {
+        A: ["one quick brown fo", "", "q|second paragraph"],
+      });
+    },
+  );
+
+  // Here the place kept with the step that is passed over is gone with what
+  // the other deleted, so nothing is read from it.
+  bothOrders(
+    "that passes over a step the other made void, the place kept with it gone too: by the caret as it is",
     async (open) => {
       const room = await open(TWO());
       const [a, b] = room.people;
@@ -1039,6 +1090,33 @@ test.describe("both undo at the same moment", () => {
             B: ["one quickBBB|AAA brown fox", "second paragraph"],
           },
     );
+  });
+});
+
+// The place a redo goes by is where the caret was before the first change of
+// its step. A step that holds changes made at two places, merged because
+// they followed one another within the merge interval, has one such place.
+//
+// The test states the outcome that is not wanted, and names the wanted one.
+test.describe("known limits: the caret after a redo of changes made at two places in one step", () => {
+  test("two Enters, at the end of a paragraph and at the start of the next, with the caret put at the second place after the undo", async ({
+    open,
+  }) => {
+    const room = await open(TWO());
+    const [a] = room.people;
+    await a.caret("brown fox|");
+    await a.press("Enter");
+    await a.caret("|second paragraph");
+    await a.press("Enter");
+    await a.press("Mod+z");
+    await a.caret("|second paragraph");
+    await a.press("Mod+Shift+z");
+    // Wanted: "one quick brown fox", "", "", "|second paragraph", where the
+    // second Enter left the caret. The fork gave that before the redo went
+    // by the kept place, when the caret was put there, and not otherwise.
+    await room.agree("two Enters, Mod+z, a click, Mod+Shift+z", {
+      A: ["one quick brown fox", "", "|", "second paragraph"],
+    });
   });
 });
 

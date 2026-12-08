@@ -103,6 +103,8 @@ async function editor(shared?: Shared, focused = true) {
       focused = true;
       dom.dispatchEvent(new Event("focusin"));
     },
+    /** A view update that changes nothing. */
+    touch: () => view.dispatch(view.state.tr),
     caretAt: (pos: number) =>
       view.dispatch(
         view.state.tr.setSelection(TextSelection.create(view.state.doc, pos)),
@@ -283,6 +285,8 @@ describe("a store that is destroyed", () => {
       a.shared.store.destroy();
       await wait(5);
       expect(a.seenByOthers()).toBe(null);
+      // The interval loro-crdt 1.20.0 runs while a store holds a state. Its
+      // 1.10.2 does not clear the field on `destroy`.
       expect(
         (a.shared.store as unknown as { timer?: unknown }).timer,
       ).toBeUndefined();
@@ -314,14 +318,21 @@ describe("a store that is destroyed", () => {
     }
   });
 
-  test("before its editor: a later caret move is not sent", async () => {
+  test("before its editor: the cursor is taken away at the next caret move, and nothing is sent after", async () => {
     const a = await editor();
     a.caretAt(4);
     await wait(5);
     a.shared.store.destroy();
     await wait(5);
+    expect(a.seenByOthers()).toBe(4);
     a.caretAt(10);
     await wait(5);
-    expect(a.seenByOthers()).not.toBe(10);
+    expect(a.seenByOthers()).toBe(null);
+    const sent = a.shared.sent.length;
+    a.caretAt(12);
+    a.touch();
+    a.touch();
+    await wait(5);
+    expect(a.shared.sent.length).toBe(sent);
   });
 });
