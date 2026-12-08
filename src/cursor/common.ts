@@ -17,9 +17,7 @@ import {
 
 import {
   CHILDREN_KEY,
-  childListIndex,
-  hasHiddenChildren,
-  isHiddenChild,
+  ChildList,
   type LoroDocType,
   type LoroNode,
   type LoroNodeMapping,
@@ -494,18 +492,21 @@ function cursorInChildren(
   mapping: LoroNodeMapping,
   bindTo: "before" | "after",
 ): Cursor | undefined {
+  // The children the editor shows: those it does not take no room.
+  const shown = new ChildList(children, mapping);
   if (!nodeParent.inlineContent) {
-    // Between two blocks. Those the editor does not show are not counted.
+    // Between two blocks.
     return children.getCursor(
-      Math.min(childListIndex(children, mapping, pos.index()), children.length),
+      shown.indexInList(Math.min(pos.index(), shown.length)),
     );
   }
 
   // A block can hold more than one LoroText: text around an inline node, or
   // the texts two people created in the same empty block.
   let consumed = 0;
-  for (let i = 0; i < children.length; i++) {
-    const child = children.get(i);
+  const all = shown.toArray();
+  for (let i = 0; i < all.length; i++) {
+    const child = all[i];
     if (child instanceof LoroText) {
       const inside = pos.parentOffset - consumed;
       if (inside <= child.length) {
@@ -525,10 +526,10 @@ function cursorInChildren(
         return child.length > 0 ? child.getCursor(0, -1) : child.getCursor(0);
       }
       consumed += child.length;
-    } else if (isContainer(child) && !isHiddenChild(children, mapping, child)) {
+    } else if (isContainer(child)) {
       if (pos.parentOffset <= consumed) {
         // This happens when user selects an image or a horizontal rule
-        return children.getCursor(i);
+        return children.getCursor(shown.indexInList(i));
       }
       consumed += sizeOfMapped(mapping.get(child.id));
     }
@@ -637,19 +638,18 @@ export function positionInContainer(
       return null;
     }
     const at = path[step + 1];
-    // The cursor is in this list, or in the text or the node at `at`.
-    const upTo = typeof at === "number" ? at : index;
+    // The cursor is in this list, or in the text or the node at `at`. The
+    // children the editor does not show take no room.
+    const shown = new ChildList(list, mapping);
+    const upTo = shown.indexInView(typeof at === "number" ? at : index);
     let offset = 0;
-    if (
-      node.inlineContent ||
-      node.childCount !== list.length ||
-      hasHiddenChildren(list, mapping)
-    ) {
-      for (let i = 0; i < Math.min(upTo, list.length); i++) {
-        const item = list.get(i);
+    if (node.inlineContent || node.childCount !== shown.length) {
+      const items = shown.toArray();
+      for (let i = 0; i < Math.min(upTo, items.length); i++) {
+        const item = items[i];
         if (item instanceof LoroText) {
           offset += item.length;
-        } else if (isContainer(item) && !isHiddenChild(list, mapping, item)) {
+        } else if (isContainer(item)) {
           offset += sizeOfMapped(mapping.get(item.id));
         }
       }

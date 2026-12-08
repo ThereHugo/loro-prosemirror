@@ -906,6 +906,58 @@ describe("a long page", () => {
   });
 });
 
+describe("a long page with a block this schema does not have", () => {
+  it("does not read the list of blocks again when someone else types, also after local Enter and deletion next to that block", () => {
+    const a = new Replica("a", 11n);
+    const b = new Replica("b", 12n, { schema: newer });
+    connect([a, b]);
+    a.fill(...Array.from({ length: 60 }, (_, i) => p(`line ${i}`)));
+    settle([a, b]);
+    b.dispatch(
+      b.state.tr.insert(
+        b.state.doc.child(0).nodeSize,
+        newer.node("quote", null, [newer.text("quoted")]),
+      ),
+    );
+    settle([a, b]);
+    const toArray = LoroList.prototype.toArray;
+    let receiving = false;
+    let longReads = 0;
+    const reads = vi
+      .spyOn(LoroList.prototype, "toArray")
+      .mockImplementation(function (this: LoroList) {
+        if (receiving && this.length >= 50) {
+          longReads++;
+        }
+        return toArray.call(this);
+      });
+    const receive = () => {
+      receiving = true;
+      a.receive(b, 99);
+      receiving = false;
+    };
+
+    // Enter at the end of the block before the quote, and deletion of the
+    // block after it.
+    a.caretAt(1 + 6);
+    a.dispatch(a.state.tr.split(a.state.selection.head));
+    const third = a.state.doc.child(0).nodeSize + a.state.doc.child(1).nodeSize;
+    a.dispatch(a.state.tr.delete(third, third + a.state.doc.child(2).nodeSize));
+    b.caretAt(b.carets().at(-1)!);
+    b.type("!");
+    receive();
+    expect(longReads).toBe(0);
+    reads.mockRestore();
+
+    settle([a, b]);
+    expect(a.text.startsWith("line 0\n\nline 2\n")).toBe(true);
+    expect(b.text.startsWith("line 0\nquoted\n\nline 2\n")).toBe(true);
+    expect(b.text.endsWith("line 59!")).toBe(true);
+    a.check("at the end");
+    b.check("at the end");
+  });
+});
+
 // Two changes that are each fine can leave Loro with content the schema
 // refuses. Every editor then shows the same completed content, and none
 // writes it: each of them would write its own.
@@ -1070,6 +1122,19 @@ describe("content this schema cannot show", () => {
     );
   };
   const quiet = () => vi.spyOn(console, "error").mockImplementation(() => {});
+  /** Select all the text one sees, and delete it. */
+  const deleteAll = (replica: Replica) =>
+    replica.dispatch(
+      replica.state.tr
+        .setSelection(
+          TextSelection.create(
+            replica.state.doc,
+            1,
+            replica.state.doc.content.size - 1,
+          ),
+        )
+        .deleteSelection(),
+    );
 
   for (const [order, ia, ib] of orders) {
     describe(`a mark (${order})`, () => {
@@ -1187,17 +1252,7 @@ describe("content this schema cannot show", () => {
         a.type("!");
         agree(a, b, "after a typed");
         expect(b.text).toBe("one\nquoted\ntwo!");
-        a.dispatch(
-          a.state.tr
-            .setSelection(
-              TextSelection.create(
-                a.state.doc,
-                1,
-                a.state.doc.content.size - 1,
-              ),
-            )
-            .deleteSelection(),
-        );
+        deleteAll(a);
         agree(a, b, "after a deleted all it sees");
         expect(a.text).toBe("");
         expect(b.text).toBe("\nquoted");
@@ -1290,17 +1345,7 @@ describe("content this schema cannot show", () => {
         a.caretAt(6 + 3);
         a.type("!");
         settle([a, b]);
-        a.dispatch(
-          a.state.tr
-            .setSelection(
-              TextSelection.create(
-                a.state.doc,
-                1,
-                a.state.doc.content.size - 1,
-              ),
-            )
-            .deleteSelection(),
-        );
+        deleteAll(a);
         settle([a, b]);
         expect(a.undo()).toBe(true);
         agree(a, b, "after the first undo");
