@@ -36,14 +36,11 @@ export type Seen = {
   /** The browser's own selection, as positions in the document. */
   domSelection: { anchor: number; head: number } | null;
   focused: boolean;
-  /** Marks switched on at the caret for the next typed character. */
-  storedMarks: string[] | null;
   /** Where each other person's cursor is drawn. */
   cursors: { name: string; pos: number }[];
   /** The range drawn as each other person's selection. */
   highlights: { name: string; from: number; to: number }[];
   canUndo: boolean;
-  canRedo: boolean;
 };
 
 export type Harness = {
@@ -63,6 +60,4 @@ export type Harness = {
   coords(pos: number): { x: number; top: number; bottom: number };
   /** Resolves once the timers and the frame that were pending have run. */
   settle(): Promise<void>;
-  /** For each top-level block, the Loro container ids behind it. */
-  containers(): string[];
 };

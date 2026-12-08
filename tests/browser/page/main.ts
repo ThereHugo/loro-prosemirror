@@ -1,8 +1,8 @@
 // One person's editor: a real ProseMirror view under the library's plugins,
 // with the keys a rich-text editor usually binds. The test opens this page
 // once per person and carries the updates between the pages itself.
-import { LoroDoc, LoroList, LoroMap, LoroText, UndoManager } from "loro-crdt";
-import { baseKeymap, setBlockType, toggleMark } from "prosemirror-commands";
+import { LoroDoc, UndoManager } from "loro-crdt";
+import { baseKeymap, toggleMark } from "prosemirror-commands";
 import { keymap } from "prosemirror-keymap";
 import { type Mark, Node, Schema } from "prosemirror-model";
 import {
@@ -19,7 +19,6 @@ import {
 } from "prosemirror-view";
 
 import {
-  canRedo,
   canUndo,
   createNodeFromLoroObj,
   CursorEphemeralStore,
@@ -42,13 +41,6 @@ const schema = new Schema({
       content: "inline*",
       parseDOM: [{ tag: "p" }],
       toDOM: () => ["p", 0],
-    },
-    heading: {
-      group: "block",
-      content: "inline*",
-      defining: true,
-      parseDOM: [{ tag: "h1" }],
-      toDOM: () => ["h1", 0],
     },
     bulletList: {
       group: "block",
@@ -93,8 +85,6 @@ const keys = keymap({
   Tab: sinkListItem(schema.nodes.listItem),
   "Shift-Tab": liftListItem(schema.nodes.listItem),
   "Mod-Shift-8": wrapInList(schema.nodes.bulletList),
-  "Mod-Alt-1": setBlockType(schema.nodes.heading),
-  "Mod-Alt-0": setBlockType(schema.nodes.paragraph),
 });
 
 const toBase64 = (bytes: Uint8Array): string => {
@@ -122,6 +112,14 @@ const tagOf = (names: Iterable<string>): string => {
     .map(([, letter]) => letter)
     .join("");
 };
+const MARK_OF_ELEMENT: { [tagName: string]: string } = {
+  STRONG: "bold",
+  EM: "italic",
+  A: "link",
+};
+/** The name a drawn cursor carries. */
+const labelOf = (cursor: Element): string =>
+  cursor.querySelector("div")?.textContent ?? "?";
 const wrap = (tag: string, text: string): string =>
   text === "" ? "" : tag ? `<${tag}:${text}>` : text;
 
@@ -171,8 +169,7 @@ function render(doc: Node, markers: Marker[] = []): string[] {
     parent.forEach((child, _offset, index) => {
       const prefix = indent + (index === 0 ? bullet : bullet ? "  " : "");
       if (child.isTextblock) {
-        const head = child.type.name === "heading" ? "# " : "";
-        lines.push(prefix + head + inline(child, pos + 1));
+        lines.push(prefix + inline(child, pos + 1));
       } else if (child.type.name === "bulletList") {
         if (previous?.type.name === "bulletList") {
           // Two lists that follow one another, not one list.
@@ -231,9 +228,7 @@ function renderDom(root: HTMLElement, nameOf: (peer: string) => string) {
       }
       if (node.classList.contains("ProseMirror-loro-cursor")) {
         select(null);
-        segments.push({
-          marker: `{${node.querySelector("div")?.textContent ?? "?"}}`,
-        });
+        segments.push({ marker: `{${labelOf(node)}}` });
         return;
       }
       if (
@@ -242,14 +237,7 @@ function renderDom(root: HTMLElement, nameOf: (peer: string) => string) {
       ) {
         return;
       }
-      const own =
-        node.tagName === "STRONG"
-          ? "bold"
-          : node.tagName === "EM"
-            ? "italic"
-            : node.tagName === "A"
-              ? "link"
-              : null;
+      const own = MARK_OF_ELEMENT[node.tagName];
       const inside = node.classList.contains("loro-selection")
         ? node.dataset.peer ?? "?"
         : peer;
@@ -285,15 +273,11 @@ function renderDom(root: HTMLElement, nameOf: (peer: string) => string) {
     for (const child of Array.from(parent.children)) {
       const prefix = indent + (index === 0 ? bullet : bullet ? "  " : "");
       if (child.classList.contains("ProseMirror-loro-cursor")) {
-        lines.push(
-          `(not in a textblock) {${child.querySelector("div")?.textContent ?? "?"}}`,
-        );
+        lines.push(`(not in a textblock) {${labelOf(child)}}`);
         continue;
       }
       if (child.tagName === "P") {
         lines.push(prefix + inline(child));
-      } else if (child.tagName === "H1") {
-        lines.push(prefix + "# " + inline(child));
       } else if (child.tagName === "UL") {
         if (previous === "UL") {
           lines.push(prefix + "~");
@@ -302,9 +286,7 @@ function renderDom(root: HTMLElement, nameOf: (peer: string) => string) {
           if (item.tagName === "LI") {
             walk(item, indent + (bullet ? "  " : ""), "- ");
           } else if (item.classList.contains("ProseMirror-loro-cursor")) {
-            lines.push(
-              `(not in a textblock) {${item.querySelector("div")?.textContent ?? "?"}}`,
-            );
+            lines.push(`(not in a textblock) {${labelOf(item)}}`);
           } else {
             lines.push(`(in a list) <${item.tagName.toLowerCase()}>`);
           }
@@ -400,7 +382,7 @@ function see(): Seen {
     };
     const widget = decoration.type.toDOM;
     if (widget) {
-      const name = widget.querySelector("div")?.textContent ?? "?";
+      const name = labelOf(widget);
       seenCursors.push({ name, pos: decoration.from });
       others.push({ pos: decoration.from, text: `{${name}}`, order: 2 });
     } else {
@@ -455,53 +437,37 @@ function see(): Seen {
     selection: { anchor, head },
     domSelection,
     focused: view.hasFocus() && document.hasFocus(),
-    storedMarks: state.storedMarks?.map((mark) => mark.type.name) ?? null,
     cursors: seenCursors,
     highlights,
     canUndo: canUndo(state),
-    canRedo: canRedo(state),
   };
 }
 
-function find(snippet: string): number[] {
-  const hits: number[] = [];
+function textblocks(): { start: number; end: number }[] {
+  const out: { start: number; end: number }[] = [];
   view.state.doc.descendants((node, pos) => {
     if (!node.isTextblock) {
       return true;
     }
-    const text = node.textBetween(0, node.content.size, undefined, "￼");
+    out.push({ start: pos + 1, end: pos + 1 + node.content.size });
+    return false;
+  });
+  return out;
+}
+
+function find(snippet: string): number[] {
+  const hits: number[] = [];
+  for (const { start, end } of textblocks()) {
+    const text = view.state.doc.textBetween(start, end, undefined, "\ufffc");
     for (
       let i = text.indexOf(snippet);
       i >= 0;
       i = text.indexOf(snippet, i + 1)
     ) {
-      hits.push(pos + 1 + i);
+      hits.push(start + i);
     }
-    return false;
-  });
-  return hits;
-}
-
-function containers(): string[] {
-  const list = doc.getMap("doc").get("children") as unknown;
-  if (!(list instanceof LoroList)) {
-    return [];
   }
-  const describe = (item: unknown): string => {
-    if (item instanceof LoroText) {
-      return `text ${item.id} ${JSON.stringify(item.toString())}`;
-    }
-    if (item instanceof LoroMap) {
-      const children = item.get("children") as unknown;
-      const inner =
-        children instanceof LoroList
-          ? children.toArray().map(describe).join(", ")
-          : "";
-      return `${String(item.get("nodeName"))} ${item.id} [${inner}]`;
-    }
-    return String(item);
-  };
-  return list.toArray().map(describe);
+  return hits;
 }
 
 const harness: Harness = {
@@ -526,17 +492,7 @@ const harness: Harness = {
   },
   see,
   find,
-  textblocks: () => {
-    const out: { start: number; end: number }[] = [];
-    view.state.doc.descendants((node, pos) => {
-      if (!node.isTextblock) {
-        return true;
-      }
-      out.push({ start: pos + 1, end: pos + 1 + node.content.size });
-      return false;
-    });
-    return out;
-  },
+  textblocks,
   coords: (pos) => {
     const rect = view.coordsAtPos(pos);
     return { x: rect.left, top: rect.top, bottom: rect.bottom };
@@ -547,7 +503,6 @@ const harness: Harness = {
         requestAnimationFrame(() => setTimeout(resolve, 0));
       }, 0);
     }),
-  containers,
 };
 
 declare global {

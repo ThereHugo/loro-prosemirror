@@ -44,10 +44,6 @@ export const p = (...content: Inline[]): BlockJson => ({
   type: "paragraph",
   content: inline(content),
 });
-export const h = (...content: Inline[]): BlockJson => ({
-  type: "heading",
-  content: inline(content),
-});
 /** A list item: a string is a paragraph. */
 export const li = (...blocks: (BlockJson | string)[]): BlockJson => ({
   type: "listItem",
@@ -71,6 +67,14 @@ class Story {
   say(line: string): void {
     this.lines.push(line);
   }
+  /** What someone sees: the first line names them, the others line up. */
+  sees(name: string, lines: string[]): void {
+    for (const [index, line] of lines.entries()) {
+      this.say(
+        `      ${index === 0 ? `${name} sees` : " ".repeat(name.length + 5)}  ${line}`,
+      );
+    }
+  }
   text(): string {
     return this.lines.join("\n");
   }
@@ -80,6 +84,16 @@ class Story {
 
 const modifier = (key: string): string =>
   key.replace(/\bMod\b/g, "ControlOrMeta");
+
+const same = (x: unknown, y: unknown): boolean =>
+  JSON.stringify(x) === JSON.stringify(y);
+
+/** The modifier keys `burst` holds: their bit and their key code. */
+const HELD: { [name: string]: { bit: number; code: number } } = {
+  Control: { bit: 2, code: 17 },
+  Meta: { bit: 4, code: 91 },
+  Shift: { bit: 8, code: 16 },
+};
 
 export class Person {
   /** Errors and warnings the page logged, and exceptions it threw. */
@@ -104,15 +118,15 @@ export class Person {
     });
   }
 
-  /** What this person sees, once the editor has finished what it was doing. */
-  async see(): Promise<Seen> {
+  /** Returns once the editor has finished what it was doing. */
+  async settled(): Promise<void> {
     await this.page.evaluate(() => window.harness.settle());
-    return this.page.evaluate(() => window.harness.see());
   }
 
-  /** The document, one line per block. */
-  async lines(): Promise<string[]> {
-    return (await this.see()).lines;
+  /** What this person sees, once the editor has finished what it was doing. */
+  async see(): Promise<Seen> {
+    await this.settled();
+    return this.page.evaluate(() => window.harness.see());
   }
 
   /** The document with this person's caret or selection. */
@@ -182,12 +196,12 @@ export class Person {
     await this.clickAt(pos);
     try {
       await this.expectSelection(pos, pos);
-    } catch {
+    } catch (error) {
       // About one click in a thousand lands elsewhere. Not looked into: the
       // place is read again and clicked again, once, and the transcript
-      // says so.
+      // says so, with where the selection was instead.
       this.story.say(
-        `${this.name}  clicks at ${JSON.stringify(spec)}: the caret is not there, a second click`,
+        `${this.name}  clicks at ${JSON.stringify(spec)}: the caret is not there (${String((error as Error).message)}), a second click`,
       );
       await this.clickAt(await this.locate(spec, "|"));
       await this.expectSelection(pos, pos);
@@ -272,26 +286,19 @@ export class Person {
         throw new Error(`burst takes letters, not ${JSON.stringify(key)}`);
       }
       const held = parts.map((part) => (part === "Mod" ? mod : part));
-      const bits: { [name: string]: number } = {
-        Control: 2,
-        Meta: 4,
-        Shift: 8,
-      };
-      const codes: { [name: string]: number } = {
-        Control: 17,
-        Meta: 91,
-        Shift: 16,
-      };
       let modifiers = 0;
-      for (const name of held) {
-        modifiers |= bits[name];
+      const hold = (type: "rawKeyDown" | "keyUp", name: string) => {
+        modifiers ^= HELD[name].bit;
         send({
-          type: "rawKeyDown",
+          type,
           key: name,
           code: `${name}Left`,
-          windowsVirtualKeyCode: codes[name],
+          windowsVirtualKeyCode: HELD[name].code,
           modifiers,
         });
+      };
+      for (const name of held) {
+        hold("rawKeyDown", name);
       }
       const shifted = held.includes("Shift");
       const plain = held.every((name) => name === "Shift");
@@ -309,24 +316,12 @@ export class Person {
       });
       send({ ...which, type: "keyUp" });
       for (const name of [...held].reverse()) {
-        modifiers &= ~bits[name];
-        send({
-          type: "keyUp",
-          key: name,
-          code: `${name}Left`,
-          windowsVirtualKeyCode: codes[name],
-          modifiers,
-        });
+        hold("keyUp", name);
       }
     }
     await Promise.all(sent);
     await session.detach();
     this.story.say(`${this.name}  presses ${keys.join(", then at once ")}`);
-  }
-
-  /** The Loro containers behind each top-level block. */
-  async containers(): Promise<string[]> {
-    return this.page.evaluate(() => window.harness.containers());
   }
 }
 
@@ -347,10 +342,6 @@ export class Room {
     readonly people: Person[],
     private readonly story: Story,
   ) {}
-
-  say(line: string): void {
-    this.story.say(line);
-  }
 
   /** Move what each person produced into the queues towards the others. */
   private async collect(): Promise<void> {
@@ -403,7 +394,7 @@ export class Room {
           ([batch, how]) => window.harness.receive(batch, how),
           [updates, options.how ?? "batch"] as const,
         );
-        await to.page.evaluate(() => window.harness.settle());
+        await to.settled();
       }
     }
     if (what !== "doc") {
@@ -413,7 +404,7 @@ export class Room {
           (batch) => window.harness.receivePresence(batch),
           presence,
         );
-        await to.page.evaluate(() => window.harness.settle());
+        await to.settled();
       }
     }
     return [updates.length, presence.length];
@@ -480,13 +471,7 @@ export class Room {
     this.story.say(`   ${label}`);
     for (const person of this.people) {
       const view = seen.get(person)!;
-      for (const [index, line] of view.all.entries()) {
-        this.story.say(
-          `      ${index === 0 ? `${person.name} sees` : " ".repeat(person.name.length + 5)}  ${line}`,
-        );
-      }
-      const same = (x: unknown, y: unknown) =>
-        JSON.stringify(x) === JSON.stringify(y);
+      this.story.sees(person.name, view.all);
       if (!same(view.screen, view.remote)) {
         problems.push(
           `${person.name}: the screen shows ${JSON.stringify(view.screen)}, the editor holds ${JSON.stringify(view.remote)}`,
@@ -511,17 +496,14 @@ export class Room {
     if (settled) {
       const first = this.people[0];
       for (const person of this.people.slice(1)) {
-        if (
-          JSON.stringify(seen.get(person)!.lines) !==
-          JSON.stringify(seen.get(first)!.lines)
-        ) {
+        if (!same(seen.get(person)!.lines, seen.get(first)!.lines)) {
           problems.push(
             `${first.name} and ${person.name} see different documents`,
           );
         }
       }
       for (const owner of this.people) {
-        const head = seen.get(owner)!.selection.head;
+        const { anchor, head } = seen.get(owner)!.selection;
         for (const viewer of this.people) {
           if (viewer === owner) {
             continue;
@@ -539,7 +521,6 @@ export class Room {
             );
           }
           // The selection: drawn from one end to the other, or not at all.
-          const { anchor } = seen.get(owner)!.selection;
           const wanted =
             anchor === head
               ? []
@@ -548,7 +529,7 @@ export class Room {
             .get(viewer)!
             .highlights.filter((highlight) => highlight.name === owner.name)
             .map(({ from, to }) => ({ from, to }));
-          if (JSON.stringify(shown) !== JSON.stringify(wanted)) {
+          if (!same(shown, wanted)) {
             problems.push(
               `${viewer.name} sees the selection of ${owner.name} as ${JSON.stringify(shown)}, it is ${JSON.stringify(wanted)}`,
             );
@@ -570,20 +551,22 @@ export class Room {
 
   /**
    * Everyone receives everything. Then nothing is wrong in general (see
-   * `look`), and each person named in `expected` sees these lines, with their
-   * own caret or selection in them. A string is a document of one line.
+   * `look`), and each person named in `expected` sees these lines, as `read`
+   * gives them. A string is a document of one line.
    */
-  async agree(
+  private async expectEach(
     label: string,
     expected: { [name: string]: string | string[] },
+    what: string,
+    read: (person: Person) => Promise<string[]>,
   ): Promise<void> {
     const problems = await this.settle(label);
     for (const person of this.people) {
       const wanted = expected[person.name];
       if (wanted !== undefined) {
         expect(
-          await person.mine(),
-          `what ${person.name} sees, ${label}`,
+          await read(person),
+          `${what} ${person.name} sees, ${label}`,
         ).toEqual(typeof wanted === "string" ? [wanted] : wanted);
       }
     }
@@ -591,25 +574,29 @@ export class Room {
   }
 
   /**
+   * Everyone receives everything. Then nothing is wrong in general (see
+   * `look`), and each person named in `expected` sees these lines, with their
+   * own caret or selection in them. A string is a document of one line.
+   */
+  agree(
+    label: string,
+    expected: { [name: string]: string | string[] },
+  ): Promise<void> {
+    return this.expectEach(label, expected, "what", (person) => person.mine());
+  }
+
+  /**
    * The same as `agree`, for the cursors of the others: each person named in
    * `expected` sees these lines, with the cursors and selections of the
    * others drawn in them and without their own.
    */
-  async shows(
+  shows(
     label: string,
     expected: { [name: string]: string | string[] },
   ): Promise<void> {
-    const problems = await this.settle(label);
-    for (const person of this.people) {
-      const wanted = expected[person.name];
-      if (wanted !== undefined) {
-        expect(
-          await person.others(),
-          `the cursors ${person.name} sees, ${label}`,
-        ).toEqual(typeof wanted === "string" ? [wanted] : wanted);
-      }
-    }
-    expect(problems, label).toEqual([]);
+    return this.expectEach(label, expected, "the cursors", (person) =>
+      person.others(),
+    );
   }
 
   /**
@@ -630,11 +617,7 @@ export class Room {
         [update],
       );
       const seen = await to.others();
-      for (const [index, line] of seen.entries()) {
-        this.story.say(
-          `      ${index === 0 ? `${to.name} sees` : " ".repeat(to.name.length + 5)}  ${line}`,
-        );
-      }
+      this.story.sees(to.name, seen);
       steps.push(seen);
     }
     return steps;
@@ -682,7 +665,7 @@ async function openRoom(
       base: snapshot,
       mergeInterval: options.mergeInterval,
     });
-    await tab.evaluate(() => window.harness.settle());
+    await person.settled();
     people.push(person);
   }
   for (const person of people) {
@@ -727,7 +710,7 @@ export const test = base.extend<Fixtures>({
     // What a page logged after the last look of the test.
     const late: string[] = [];
     for (const person of rooms.flatMap((room) => room.people)) {
-      await person.page.evaluate(() => window.harness.settle()).catch(() => {});
+      await person.settled().catch(() => {});
       for (const error of person.errors.splice(0)) {
         late.push(`${person.name}: logged ${error}`);
         story.say(`      PROBLEM  ${person.name}: logged ${error}`);

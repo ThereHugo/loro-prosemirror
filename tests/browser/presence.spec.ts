@@ -18,6 +18,7 @@ import {
   ul,
 } from "./people";
 
+const TWO = () => page(p("one quick brown fox"), p("second paragraph"));
 const MARKED = () =>
   page(
     p("one ", bold("quick"), " brown ", link("fox"), " jumps"),
@@ -443,9 +444,7 @@ test.describe("a cursor is only ever drawn where its owner's caret is", () => {
   bothOrders(
     "after the character under the other's cursor was deleted",
     async (open) => {
-      const room = await open(
-        page(p("one quick brown fox"), p("second paragraph")),
-      );
+      const room = await open(TWO());
       const [a, b] = room.people;
       await a.caret("one| quick");
       await b.caret("second paragraph|");
@@ -465,9 +464,7 @@ test.describe("a cursor is only ever drawn where its owner's caret is", () => {
   bothOrders(
     "after an Enter in the block the other's cursor is in",
     async (open) => {
-      const room = await open(
-        page(p("one quick brown fox"), p("second paragraph")),
-      );
+      const room = await open(TWO());
       const [a, b] = room.people;
       await a.caret("quick| brown");
       await b.caret("brown| fox");
@@ -517,9 +514,7 @@ test.describe("a cursor is only ever drawn where its owner's caret is", () => {
   // what happens to two states set in one millisecond. It shows that the
   // cursor is still at the caret after keys handled with no timer in between.
   bothOrders("after letters typed in one burst", async (open) => {
-    const room = await open(
-      page(p("one quick brown fox"), p("second paragraph")),
-    );
+    const room = await open(TWO());
     const [a] = room.people;
     await a.caret("quick| brown");
     await room.sync();
@@ -535,9 +530,7 @@ test.describe("a cursor is only ever drawn where its owner's caret is", () => {
   // state per millisecond this test fails in about half of its runs.
   // `tests/cursor-store.test.ts` chooses the millisecond.
   bothOrders("after an undo that moves the caret twice", async (open) => {
-    const room = await open(
-      page(p("one quick brown fox"), p("second paragraph")),
-    );
+    const room = await open(TWO());
     const [a] = room.people;
     await a.select("quick [brown ]fox");
     await a.press("Backspace");

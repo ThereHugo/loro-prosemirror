@@ -6,7 +6,6 @@
 // as `replica.ts` does: what matters here is when a state is set, and a
 // browser test cannot choose the millisecond.
 import { LoroDoc, type PeerID } from "loro-crdt";
-import { Schema } from "prosemirror-model";
 import {
   EditorState,
   TextSelection,
@@ -21,14 +20,7 @@ import {
   LoroSyncPlugin,
   type LoroDocType,
 } from "../src";
-
-const schema = new Schema({
-  nodes: {
-    doc: { content: "block+" },
-    paragraph: { group: "block", content: "inline*" },
-    text: { group: "inline" },
-  },
-});
+import { p, schema } from "./replica";
 
 const TEXT = "one quick brown fox";
 const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
@@ -78,9 +70,7 @@ async function editor(shared?: Shared, focused = true) {
   const view = {
     state: EditorState.create({
       schema,
-      doc: schema.node("doc", null, [
-        schema.node("paragraph", null, [schema.text(TEXT)]),
-      ]),
+      doc: schema.node("doc", null, [p(TEXT)]),
       plugins: [sync, cursor],
     }),
     isDestroyed: false,
@@ -134,6 +124,7 @@ async function editor(shared?: Shared, focused = true) {
         other.apply(update);
       }
       const state = other.getAll()[doc.peerIdStr];
+      other.destroy();
       if (!state?.anchor) {
         return null;
       }
@@ -148,45 +139,46 @@ async function editor(shared?: Shared, focused = true) {
 // does not always fall within one millisecond: each case runs several times.
 const TIMES = 20;
 
+/**
+ * An editor whose caret others see at 4 does `act` within one millisecond.
+ * Others then see its caret at `expected`, or none when that is null.
+ */
+async function inOneMillisecond(
+  expected: number | null,
+  act: (a: Awaited<ReturnType<typeof editor>>) => void,
+) {
+  for (let i = 0; i < TIMES; i++) {
+    const a = await editor();
+    a.caretAt(4);
+    await wait(5);
+    startOfMillisecond();
+    act(a);
+    await wait(5);
+    expect(a.seenByOthers()).toBe(expected);
+  }
+}
+
 describe("cursor states set with no pause between them", () => {
   test("two caret moves: others end with the second", async () => {
-    for (let i = 0; i < TIMES; i++) {
-      const a = await editor();
-      a.caretAt(4);
-      await wait(5);
-      startOfMillisecond();
+    await inOneMillisecond(15, (a) => {
       a.caretAt(10);
       a.caretAt(15);
-      await wait(5);
-      expect(a.seenByOthers()).toBe(15);
-    }
+    });
   });
 
   test("a caret move, then the caret back where it was: others end there", async () => {
-    for (let i = 0; i < TIMES; i++) {
-      const a = await editor();
-      a.caretAt(4);
-      await wait(5);
-      startOfMillisecond();
+    await inOneMillisecond(10, (a) => {
       a.caretAt(10);
       a.caretAt(15);
       a.caretAt(10);
-      await wait(5);
-      expect(a.seenByOthers()).toBe(10);
-    }
+    });
   });
 
   test("a caret move, then the editor loses focus: others see no cursor", async () => {
-    for (let i = 0; i < TIMES; i++) {
-      const a = await editor();
-      a.caretAt(4);
-      await wait(5);
-      startOfMillisecond();
+    await inOneMillisecond(null, (a) => {
       a.caretAt(10);
       a.blur();
-      await wait(5);
-      expect(a.seenByOthers()).toBe(null);
-    }
+    });
   });
 });
 
@@ -203,30 +195,18 @@ describe("an editor that is destroyed", () => {
   });
 
   test("right after a caret move: others see no cursor", async () => {
-    for (let i = 0; i < TIMES; i++) {
-      const a = await editor();
-      a.caretAt(4);
-      await wait(5);
-      startOfMillisecond();
+    await inOneMillisecond(null, (a) => {
       a.caretAt(10);
       a.destroy();
-      await wait(5);
-      expect(a.seenByOthers()).toBe(null);
-    }
+    });
   });
 
   test("right after a caret move and a loss of focus: others see no cursor", async () => {
-    for (let i = 0; i < TIMES; i++) {
-      const a = await editor();
-      a.caretAt(4);
-      await wait(5);
-      startOfMillisecond();
+    await inOneMillisecond(null, (a) => {
       a.caretAt(10);
       a.blur();
       a.destroy();
-      await wait(5);
-      expect(a.seenByOthers()).toBe(null);
-    }
+    });
   });
 
   // An application that takes an editor down and puts a new one up gives

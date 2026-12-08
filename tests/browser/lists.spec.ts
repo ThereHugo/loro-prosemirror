@@ -6,6 +6,21 @@
 // cursor drawn where their caret is.
 import { bothOrders, li, p, page, test, ul } from "./people";
 
+/**
+ * Puts the lines B typed in into what each of the two sees: with B's caret
+ * for B, without it for A.
+ */
+const typedByB = (
+  forA: string[],
+  forB: string[],
+  changed: { readonly [index: number]: string },
+): void => {
+  for (const [index, line] of Object.entries(changed)) {
+    forA[Number(index)] = line.replace("|", "");
+    forB[Number(index)] = line;
+  }
+};
+
 const LIST = () =>
   page(p("intro"), ul("first item", "second item", "third item"), p("outro"));
 
@@ -166,10 +181,7 @@ test.describe("Enter at the end of an item while the other types", () => {
       ];
       const forA = [...lines];
       const forB = [...lines];
-      for (const [index, line] of Object.entries(changed)) {
-        forA[Number(index)] = line.replace("|", "");
-        forB[Number(index)] = line;
-      }
+      typedByB(forA, forB, changed);
       forA[3] = "- new|";
       await room.agree("then", { A: forA, B: forB });
     });
@@ -225,10 +237,7 @@ test.describe("Enter on an empty item while the other types", () => {
       const lines = ["intro", "- first item", "", "- third item", "outro"];
       const forA = [...lines];
       const forB = [...lines];
-      for (const [index, line] of Object.entries(changed)) {
-        forA[Number(index)] = line.replace("|", "");
-        forB[Number(index)] = line;
-      }
+      typedByB(forA, forB, changed);
       forA[2] = "|";
       await room.agree("then", { A: forA, B: forB });
       await a.type("A");
@@ -291,10 +300,7 @@ test.describe("Backspace at the start of an item while the other types", () => {
       ];
       const forA = [...lines];
       const forB = [...lines];
-      for (const [index, line] of Object.entries(changed)) {
-        forA[Number(index)] = line.replace("|", "");
-        forB[Number(index)] = line;
-      }
+      typedByB(forA, forB, changed);
       forA[2] = "  |second item";
       await room.agree("then", { A: forA, B: forB });
     });
@@ -323,10 +329,7 @@ test.describe("indent an item while the other types", () => {
       ];
       const forA = [...lines];
       const forB = [...lines];
-      for (const [index, line] of Object.entries(changed)) {
-        forA[Number(index)] = line.replace("|", "");
-        forB[Number(index)] = line;
-      }
+      typedByB(forA, forB, changed);
       forA[2] = "  - second item|";
       await room.agree("then", { A: forA, B: forB });
       await a.type("A");
@@ -363,10 +366,7 @@ test.describe("outdent an item while the other types", () => {
       ];
       const forA = [...lines];
       const forB = [...lines];
-      for (const [index, line] of Object.entries(changed)) {
-        forA[Number(index)] = line.replace("|", "");
-        forB[Number(index)] = line;
-      }
+      typedByB(forA, forB, changed);
       forA[3] = "- nested two|";
       await room.agree("then", { A: forA, B: forB });
     });
@@ -387,10 +387,7 @@ test.describe("turn a paragraph into a list item while the other types", () => {
       await b.type("BB");
       const forA = ["intro", "- middle|", "outro"];
       const forB = ["intro", "- middle", "outro"];
-      for (const [index, line] of Object.entries(changed)) {
-        forA[Number(index)] = line.replace("|", "");
-        forB[Number(index)] = line;
-      }
+      typedByB(forA, forB, changed);
       await room.agree("then", { A: forA, B: forB });
     });
   }
