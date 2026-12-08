@@ -508,14 +508,18 @@ function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
     const redoing = loroUndoPluginKey.getState(editorState)?.redoing.current;
     if (redoing) {
       const doc = state.doc as LoroDocType;
-      const end =
-        endOfTextChange(event, doc, mapping, root.id) ??
-        endOfChange(
-          editorState.doc,
-          tr.doc,
-          redoing.caret ?? editorState.selection.head,
-          () => endOfAddedBlocks(event, doc, mapping, root.id),
-        );
+      let end = endOfTextChange(event, doc, mapping, root.id);
+      if (end == null) {
+        const added = endOfAddedBlocks(event, doc, mapping, root.id);
+        const endFor = (caret: number) =>
+          endOfChange(editorState.doc, tr.doc, caret, added);
+        // By where the caret was before the change, when the redo step
+        // told, and by the caret as it is now otherwise. The second is kept
+        // for the undo plugin: the undo manager may have redone another
+        // step than the one that told.
+        redoing.otherwise = endFor(editorState.selection.head);
+        end = redoing.caret == null ? redoing.otherwise : endFor(redoing.caret);
+      }
       if (end != null && end >= 0 && end <= tr.doc.content.size) {
         tr.setSelection(Selection.near(tr.doc.resolve(end), -1));
       }
@@ -658,20 +662,20 @@ function endOfAddedBlocks(
  * as a position in `after`. Null when it changed no text, only marks or the
  * way the blocks are nested: the selection then stays on its text.
  *
- * `caret` is a position in `before`: where the caret was before the change
- * that is redone, which the undo left with the redo step, or failing that
- * where the caret is now. It settles a change that can be read in more than
- * one way: an "a" added to "aa" is the same document whichever "a" is the new
- * one, and so is an empty paragraph added before or after a boundary between
- * blocks. The reading that starts or ends at the caret is the one that
- * happened there. When the caret is somewhere else, `added` is asked for the
- * end of the blocks the redo added.
+ * `caret` is a position in `before`: where the caret is, or where the caret
+ * was before the change that is redone, when the undo left that place with
+ * the redo step. It settles a change that can be read in more than one way:
+ * an "a" added to "aa" is the same document whichever "a" is the new one, and
+ * so is an empty paragraph added before or after a boundary between blocks.
+ * The reading that starts or ends at the caret is the one that happened
+ * there. When the caret is somewhere else, the answer is `added`, the end of
+ * the blocks the redo added as its event tells, when it added any.
  */
 function endOfChange(
   before: Node,
   after: Node,
   caret: number,
-  added: () => number | null,
+  added: number | null,
 ): number | null {
   const span = changedSpan(before.content, after.content);
   if (span == null) {
@@ -692,7 +696,19 @@ function endOfChange(
       return now - slide;
     }
   }
-  return overlap > 0 ? added() ?? now : now;
+  return overlap > 0 ? added ?? now : now;
+}
+
+/** Puts the caret at a position of the document, or as near as it can be. */
+export function setCaretNear(view: EditorView, pos: number): void {
+  const { doc, selection } = view.state;
+  if (view.isDestroyed || pos < 0 || pos > doc.content.size) {
+    return;
+  }
+  const near = Selection.near(doc.resolve(pos), -1);
+  if (!near.eq(selection)) {
+    view.dispatch(view.state.tr.setSelection(near));
+  }
 }
 
 /**

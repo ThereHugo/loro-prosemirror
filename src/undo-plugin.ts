@@ -1,4 +1,4 @@
-import { Cursor, UndoManager } from "loro-crdt";
+import { type ContainerID, Cursor, UndoManager, type Value } from "loro-crdt";
 import {
   type Command,
   EditorState,
@@ -6,10 +6,17 @@ import {
   type StateField,
 } from "prosemirror-state";
 import { EditorView } from "prosemirror-view";
-import { convertPmSelectionToCursors, locateCursor } from "./cursor/common";
+import {
+  convertPmSelectionToCursors,
+  cursorEq,
+  locateCursor,
+  locateStableCaret,
+  type StableCaret,
+  stableCaretAt,
+} from "./cursor/common";
 import type { LoroDocType } from "./lib";
-import { syncCursorsToPmSelection } from "./sync-plugin";
-import { loroSyncPluginKey } from "./sync-plugin-key";
+import { setCaretNear, syncCursorsToPmSelection } from "./sync-plugin";
+import { loroSyncPluginKey, type LoroSyncPluginState } from "./sync-plugin-key";
 import { configLoroTextStyle } from "./text-style";
 import {
   loroUndoPluginKey,
@@ -112,7 +119,7 @@ export const LoroUndoPlugin = (props: LoroUndoPluginProps): Plugin => {
         }
 
         return {
-          value: origin?.encode() ?? null,
+          value: origin ? caretToKeep(view.state, loroState, origin) : null,
           // The undo manager will internally transform the cursors.
           // Undo/redo operations may recreate deleted content, so we need to remap
           // the cursors to their new positions. Additionally, if containers are deleted
@@ -128,12 +135,25 @@ export const LoroUndoPlugin = (props: LoroUndoPluginProps): Plugin => {
         if (loroState?.doc == null) {
           return;
         }
+        restored = null;
         const undoState = loroUndoPluginKey.getState(view.state);
-        if (undoState?.redoing.current) {
+        const redoing = undoState?.redoing.current;
+        if (undoState && redoing) {
           // The cursors kept with a step that was undone are those of the
           // selection after the undo: they point at where the text that
-          // comes back was not yet. The sync plugin puts the caret at the
-          // end of what a redo brings back.
+          // comes back was not yet. The sync plugin has put the caret at the
+          // end of what the redo brought back. It went by the place the next
+          // redo step told. The undo manager passes over a step that would
+          // change nothing: when this is not that step, the caret goes where
+          // it would have gone without that place.
+          const { otherwise } = redoing;
+          if (
+            redoing.caret != null &&
+            otherwise != null &&
+            !sameCaret(keptCaret(meta.value), redoing.kept)
+          ) {
+            undoState.afterUndo.current = () => setCaretNear(view, otherwise);
+          }
           return;
         }
 
@@ -200,28 +220,81 @@ export const redo: Command = (state, dispatch): boolean => {
     return undoState.undoManager.canRedo();
   }
 
-  return run(undoState, "redo", caretBeforeRedo(state, undoState.undoManager));
+  const kept = keptCaret(undoState.undoManager.topRedoValue?.());
+  return run(undoState, "redo", {
+    kept,
+    caret: caretBeforeRedo(state, kept),
+  });
 };
 
 /**
- * Where the caret was before the change that the next redo brings back, as a
- * position in `state.doc`: the undo of that change put the caret there and
- * left the place with the redo step. Null when it is not known: a step left
- * by something else than this plugin's undo, a place that is gone since, or
- * a loro-crdt that does not show the step.
+ * What an undo leaves with its redo step: the place it puts the caret back
+ * to, where the caret was before the change, in the form in which the caret
+ * itself is followed through the changes of others.
+ */
+function caretToKeep(
+  state: EditorState,
+  loroState: LoroSyncPluginState,
+  cursor: Cursor,
+): Value {
+  try {
+    const doc = loroState.doc as LoroDocType;
+    const found = locateCursor(
+      cursor,
+      doc,
+      loroState.mapping,
+      loroState.containerId,
+    );
+    if (!found) {
+      return null;
+    }
+    const caret = stableCaretAt(state.doc, found.pos, doc, loroState.mapping);
+    return {
+      block: caret.block ?? null,
+      cursor: caret.cursor?.encode() ?? null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** The caret an undo left with a step, or null for any other value. */
+function keptCaret(value: Value | undefined): StableCaret | null {
+  if (value == null || typeof value !== "object" || !("cursor" in value)) {
+    return null;
+  }
+  const { block, cursor } = value as { block?: Value; cursor?: Value };
+  try {
+    const caret: StableCaret = {
+      block: typeof block === "string" ? (block as ContainerID) : undefined,
+      cursor: cursor instanceof Uint8Array ? Cursor.decode(cursor) : undefined,
+    };
+    return caret.block || caret.cursor ? caret : null;
+  } catch {
+    return null;
+  }
+}
+
+const sameCaret = (a: StableCaret | null, b: StableCaret | null): boolean =>
+  a?.block === b?.block && cursorEq(a?.cursor, b?.cursor);
+
+/**
+ * Where the caret was before the change that the next redo step brings
+ * back, as a position in `state.doc`. Null when the step does not tell: it
+ * was not left by this plugin's undo, the place is gone since, or this
+ * loro-crdt does not show the step.
  */
 function caretBeforeRedo(
   state: EditorState,
-  undoManager: UndoManager,
+  kept: StableCaret | null,
 ): number | null {
   const loroState = loroSyncPluginKey.getState(state);
-  const value = undoManager.topRedoValue?.();
-  if (loroState?.doc == null || !(value instanceof Uint8Array)) {
+  if (kept == null || loroState?.doc == null) {
     return null;
   }
   try {
-    const found = locateCursor(
-      Cursor.decode(value),
+    const found = locateStableCaret(
+      kept,
       loroState.doc as LoroDocType,
       loroState.mapping,
       loroState.containerId,
@@ -244,11 +317,10 @@ function caretBeforeRedo(
 function run(
   undoState: LoroUndoPluginState,
   what: "undo" | "redo",
-  caretBeforeRedo: number | null = null,
+  redoing: LoroUndoPluginState["redoing"]["current"] = null,
 ): boolean {
   undoState.isUndoing.current = true;
-  undoState.redoing.current =
-    what === "redo" ? { caret: caretBeforeRedo } : null;
+  undoState.redoing.current = redoing;
   try {
     return what === "redo"
       ? undoState.undoManager.redo()

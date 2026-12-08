@@ -57,12 +57,7 @@ export class CursorEphemeralStore extends EphemeralStore<CursorEphemeralStateMap
     }
     const state = this.waiting!;
     this.waiting = undefined;
-    // A store that was destroyed in the meantime sets nothing more, but
-    // still takes its state away: what waits is then as a rule the empty
-    // state of an editor destroyed just before, which others need.
-    if (!this.destroyed || isEmpty(state)) {
-      this.write(state);
-    }
+    this.write(state);
   };
 
   destroy() {
@@ -71,7 +66,10 @@ export class CursorEphemeralStore extends EphemeralStore<CursorEphemeralStateMap
   }
 
   private write(state: CursorPresenceState) {
-    if (isEmpty(state)) {
+    // A store that was destroyed sets nothing more, and takes away the state
+    // it has: an editor that lives on, or one destroyed a moment before,
+    // would otherwise leave others with a cursor that nothing will remove.
+    if (this.destroyed || isEmpty(state)) {
       this.delete(this.peer);
     } else {
       this.set(this.peer, {

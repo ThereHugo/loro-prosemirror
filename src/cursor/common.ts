@@ -362,7 +362,7 @@ function absolutePositionToCursor(
   return caret.cursor;
 }
 
-function stableCaretAt(
+export function stableCaretAt(
   pmRootNode: Node,
   anchor: number,
   doc: LoroDocType,
