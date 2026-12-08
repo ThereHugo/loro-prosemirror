@@ -166,10 +166,10 @@ describe("cursor states set with no pause between them", () => {
     });
   });
 
-  // Others end there without the rule too, as they keep the first state. What
-  // this needs is that the plugin compares a new selection with the state
-  // that waits, not with the one that was set: otherwise it sets nothing for
-  // the third move, and the second goes out after the first.
+  // What this needs besides the rule is that the plugin compares a new
+  // selection with the state that waits, not with the one that was set:
+  // otherwise it sets nothing for the third move, and the second goes out
+  // after the first.
   test("a caret move, then the caret back where it was: others end there", async () => {
     await inOneMillisecond(10, (a) => {
       a.caretAt(10);
@@ -270,8 +270,9 @@ describe("an editor without the focus", () => {
   });
 });
 
+// A store that was destroyed takes its state away and sets nothing more.
 describe("a store that is destroyed", () => {
-  test("while a caret move waits for its millisecond: nothing is set after", async () => {
+  test("while a caret move waits for its millisecond: others see no cursor, and its timer stays stopped", async () => {
     for (let i = 0; i < TIMES; i++) {
       const a = await editor();
       a.caretAt(4);
@@ -280,9 +281,11 @@ describe("a store that is destroyed", () => {
       a.caretAt(10);
       a.caretAt(15);
       a.shared.store.destroy();
-      const sent = a.shared.sent.length;
       await wait(5);
-      expect(a.shared.sent.length).toBe(sent);
+      expect(a.seenByOthers()).toBe(null);
+      expect(
+        (a.shared.store as unknown as { timer?: unknown }).timer,
+      ).toBeUndefined();
     }
   });
 
@@ -292,5 +295,33 @@ describe("a store that is destroyed", () => {
       a.destroy();
       a.shared.store.destroy();
     });
+  });
+
+  test("right after one of its editors, as a second one takes the focus: others see no cursor", async () => {
+    for (let i = 0; i < TIMES; i++) {
+      const a = await editor();
+      const b = await editor(a.shared, false);
+      a.caretAt(4);
+      b.caretAt(10);
+      await wait(5);
+      startOfMillisecond();
+      a.caretAt(15);
+      a.destroy();
+      b.focus();
+      a.shared.store.destroy();
+      await wait(5);
+      expect(b.seenByOthers()).toBe(null);
+    }
+  });
+
+  test("before its editor: a later caret move is not sent", async () => {
+    const a = await editor();
+    a.caretAt(4);
+    await wait(5);
+    a.shared.store.destroy();
+    await wait(5);
+    a.caretAt(10);
+    await wait(5);
+    expect(a.seenByOthers()).not.toBe(10);
   });
 });

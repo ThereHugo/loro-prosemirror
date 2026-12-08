@@ -803,6 +803,80 @@ test.describe("the caret after a redo", () => {
     });
   }
 
+  // The place the undo put the caret back to is followed the way the caret
+  // itself is: at the start of a block it stays there whatever is typed there.
+  bothOrders(
+    "of an Enter at the start of a paragraph, after the other typed at that start between the undo and the redo: at the start of its text",
+    async (open) => {
+      const room = await open(TWO());
+      const [a, b] = room.people;
+      await a.caret("|second paragraph");
+      await a.press("Enter");
+      await a.press("Mod+z");
+      await room.sync();
+      await b.caret("|second paragraph");
+      await b.type("Z");
+      await room.agree("Enter, Mod+z, the other types at the start", {
+        A: ["one quick brown fox", "|Zsecond paragraph"],
+      });
+      await a.press("Mod+Shift+z");
+      await room.agree("Mod+Shift+z", {
+        A: ["one quick brown fox", "", "|Zsecond paragraph"],
+      });
+    },
+  );
+
+  bothOrders(
+    "of an Enter at the start of a list item, after the other typed at that start between the undo and the redo: at the start of its text",
+    async (open) => {
+      const room = await open(LIST());
+      const [a, b] = room.people;
+      await a.caret("|second item");
+      await a.press("Enter");
+      await a.press("Mod+z");
+      await room.sync();
+      await b.caret("|second item");
+      await b.type("Z");
+      await room.sync();
+      await a.press("Mod+Shift+z");
+      await room.agree("Enter, Mod+z, the other types at the start, redo", {
+        A: [
+          "intro",
+          "- first item",
+          "- ",
+          "- |Zsecond item",
+          "- third item",
+          "outro",
+        ],
+      });
+    },
+  );
+
+  // loro-crdt 1.20.0 passes over a redo step that would change nothing and
+  // does the next one. The caret goes by the step that is done.
+  bothOrders(
+    "that passes over a step the other made void: by the step that is done",
+    async (open) => {
+      const room = await open(TWO());
+      const [a, b] = room.people;
+      await a.select("quick [brown ]fox");
+      await a.press("Backspace");
+      await a.wait(1300);
+      await a.caret("|second paragraph");
+      await a.press("Enter");
+      await a.press("Mod+z", 2);
+      await room.sync();
+      await b.select("quick [brown ]fox");
+      await b.press("Backspace");
+      await room.sync();
+      await a.caret("|second paragraph");
+      await a.press("Mod+Shift+z");
+      await room.agree("Mod+Shift+z, which passes over the deletion", {
+        A: ["one quick fox", "", "|second paragraph"],
+      });
+    },
+  );
+
   test("of letters typed among the same letters, when the caret was put elsewhere after the undo", async ({
     open,
   }) => {
