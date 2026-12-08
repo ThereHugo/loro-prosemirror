@@ -61,6 +61,23 @@ export const schema = new Schema({
   },
 });
 
+/**
+ * The schema of a newer version of the app: one more block type, one more
+ * inline node and one more mark. Someone on the version above edits the same
+ * document without them.
+ */
+export const newer: Schema = new Schema({
+  nodes: schema.spec.nodes
+    .addBefore("text", "quote", { group: "block", content: "inline*" })
+    .addBefore("text", "tag", {
+      group: "inline",
+      inline: true,
+      atom: true,
+      attrs: { name: { default: "" } },
+    }),
+  marks: schema.spec.marks.addToEnd("underline", {}),
+});
+
 export const p = (text: string): Node =>
   schema.node("paragraph", null, text ? [schema.text(text)] : []);
 
@@ -105,6 +122,8 @@ type TestView = {
   dispatch(transaction: Transaction): void;
 };
 
+export type ReplicaOptions = { from?: Uint8Array; schema?: Schema };
+
 export class Replica {
   readonly name: string;
   readonly doc: LoroDocType;
@@ -125,9 +144,14 @@ export class Replica {
    * `peer` is the Loro peer id. Loro orders what two people insert at one
    * place by it, so a run only replays when it is fixed. Not 1: that is the
    * peer that wrote the first paragraph. Timers must be faked (`vi`).
-   * `from` is the document to open, by default one empty paragraph.
+   * `from` is the document to open, by default one empty paragraph, and
+   * `schema` that of this person's version of the app.
    */
-  constructor(name: string, peer: bigint, from: Uint8Array = base()) {
+  constructor(
+    name: string,
+    peer: bigint,
+    { from = base(), schema: own = schema }: ReplicaOptions = {},
+  ) {
     this.name = name;
     this.doc = new LoroDoc() as LoroDocType;
     this.doc.setPeerId(peer);
@@ -140,7 +164,7 @@ export class Replica {
     });
     const replica = this;
     this.view = {
-      state: EditorState.create({ schema, plugins: [sync, history] }),
+      state: EditorState.create({ schema: own, plugins: [sync, history] }),
       isDestroyed: false,
       dispatch(tr: Transaction) {
         replica.apply(tr);
@@ -161,13 +185,24 @@ export class Replica {
     return this.view.state;
   }
 
-  /** The Loro container behind each block of the page, in order. */
+  /**
+   * The Loro container behind each block of the page, in order. A block of a
+   * type this editor's schema does not have is not on its page.
+   */
   containers(): string[] {
     const list: unknown = this.doc.getMap("doc").get("children");
     if (!(list instanceof LoroList)) {
       return [];
     }
-    return list.toArray().map((child) => (isContainer(child) ? child.id : ""));
+    const { nodes } = this.state.schema;
+    return list
+      .toArray()
+      .filter(
+        (child) =>
+          !(child instanceof LoroMap) ||
+          nodes[child.get("nodeName") as string] != null,
+      )
+      .map((child) => (isContainer(child) ? child.id : ""));
   }
 
   /**
@@ -330,7 +365,7 @@ export class Replica {
   check(where: string): void {
     this.state.doc.check();
     const fresh = createNodeFromLoroObj(
-      schema,
+      this.state.schema,
       this.doc.getMap("doc") as LoroNode,
       new Map(),
     );
@@ -395,9 +430,13 @@ export const settle = (replicas: Replica[]): void => {
 };
 
 /** Two connected people. */
-export const pair = (aPeer = 11n, bPeer = 12n): [Replica, Replica] => {
-  const a = new Replica("a", aPeer);
-  const b = new Replica("b", bPeer);
+export const pair = (
+  aPeer = 11n,
+  bPeer = 12n,
+  options: { a?: ReplicaOptions; b?: ReplicaOptions } = {},
+): [Replica, Replica] => {
+  const a = new Replica("a", aPeer, options.a);
+  const b = new Replica("b", bPeer, options.b);
   connect([a, b]);
   return [a, b];
 };

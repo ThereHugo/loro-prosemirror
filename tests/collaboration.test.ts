@@ -3,18 +3,28 @@
 // one piece, their caret stays in their text, what they type is kept. That an
 // editor equals its Loro document and that everyone ends up with the same
 // document is checked too, but says nothing about whose text lands where.
-import { LoroDoc, LoroList } from "loro-crdt";
+import { type Cursor, LoroDoc, LoroList } from "loro-crdt";
 import type { Node } from "prosemirror-model";
 import {
   type EditorState,
+  type Selection,
   TextSelection,
   type Transaction,
 } from "prosemirror-state";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 
 import {
   connect,
   item,
+  newer,
   p,
   pair,
   random,
@@ -856,33 +866,46 @@ describe("a sentence among other changes", () => {
 // Reading the list of blocks from Loro costs more than everything else done
 // for a change on a long page. The ids of the blocks are kept instead, and
 // followed through the changes that the editor writes itself.
+/**
+ * `a` receives what `b` sent, counting each read of a list of 50 children or
+ * more meanwhile. Only while receiving: the harness reads the list itself
+ * around each local change.
+ */
+const countLongReads = (a: Replica, b: Replica) => {
+  const toArray = LoroList.prototype.toArray;
+  let receiving = false;
+  let longReads = 0;
+  const spy = vi
+    .spyOn(LoroList.prototype, "toArray")
+    .mockImplementation(function (this: LoroList) {
+      if (receiving && this.length >= 50) {
+        longReads++;
+      }
+      return toArray.call(this);
+    });
+  // Also when the test fails before it restores the spy itself.
+  onTestFinished(() => spy.mockRestore());
+  return {
+    receive() {
+      receiving = true;
+      a.receive(b, 99);
+      receiving = false;
+    },
+    count: () => longReads,
+    restore: () => spy.mockRestore(),
+  };
+};
+
 describe("a long page", () => {
   it("does not read the list of blocks again when someone else types, also after local Enter and deletion", () => {
     const [a, b] = pair();
     a.fill(...Array.from({ length: 60 }, (_, i) => p(`line ${i}`)));
     settle([a, b]);
-    // Counted only while a change is received: the harness reads the list
-    // itself around each local change.
-    const toArray = LoroList.prototype.toArray;
-    let receiving = false;
-    let longReads = 0;
-    const reads = vi
-      .spyOn(LoroList.prototype, "toArray")
-      .mockImplementation(function (this: LoroList) {
-        if (receiving && this.length >= 50) {
-          longReads++;
-        }
-        return toArray.call(this);
-      });
-    const receive = () => {
-      receiving = true;
-      a.receive(b, 99);
-      receiving = false;
-    };
+    const reads = countLongReads(a, b);
 
     b.caretAt(b.carets().at(-1)!);
     b.type("!");
-    receive();
+    reads.receive();
     expect(a.text.endsWith("line 59!")).toBe(true);
 
     // The editor adds a block and removes another: the ids follow.
@@ -891,15 +914,50 @@ describe("a long page", () => {
     const third = a.state.doc.child(0).nodeSize + a.state.doc.child(1).nodeSize;
     a.dispatch(a.state.tr.delete(third, third + a.state.doc.child(2).nodeSize));
     b.type("?");
-    receive();
-    expect(longReads).toBe(0);
-    reads.mockRestore();
+    reads.receive();
+    expect(reads.count()).toBe(0);
+    reads.restore();
 
     expect(a.text.startsWith("line\n 0\nline 2\n")).toBe(true);
     expect(a.text.endsWith("line 59!?")).toBe(true);
     a.check("after changes on both sides");
     settle([a, b]);
     expect(b.text).toBe(a.text);
+    b.check("at the end");
+  });
+});
+
+describe("a long page with a block this schema does not have", () => {
+  it("does not read the list of blocks again when someone else types, also after local Enter and deletion next to that block", () => {
+    const [a, b] = pair(11n, 12n, { b: { schema: newer } });
+    a.fill(...Array.from({ length: 60 }, (_, i) => p(`line ${i}`)));
+    settle([a, b]);
+    b.dispatch(
+      b.state.tr.insert(
+        b.state.doc.child(0).nodeSize,
+        newer.node("quote", null, [newer.text("quoted")]),
+      ),
+    );
+    settle([a, b]);
+    const reads = countLongReads(a, b);
+
+    // Enter at the end of the block before the quote, and deletion of the
+    // block after it.
+    a.caretAt(1 + 6);
+    a.dispatch(a.state.tr.split(a.state.selection.head));
+    const third = a.state.doc.child(0).nodeSize + a.state.doc.child(1).nodeSize;
+    a.dispatch(a.state.tr.delete(third, third + a.state.doc.child(2).nodeSize));
+    b.caretAt(b.carets().at(-1)!);
+    b.type("!");
+    reads.receive();
+    expect(reads.count()).toBe(0);
+    reads.restore();
+
+    settle([a, b]);
+    expect(a.text.startsWith("line 0\n\nline 2\n")).toBe(true);
+    expect(b.text.startsWith("line 0\nquoted\n\nline 2\n")).toBe(true);
+    expect(b.text.endsWith("line 59!")).toBe(true);
+    a.check("at the end");
     b.check("at the end");
   });
 });
@@ -999,8 +1057,8 @@ describe("content that the schema refuses", () => {
     settle([a, b]);
     expect(blocksInLoro(a)).toEqual([]);
     const page = a.doc.export({ mode: "snapshot" });
-    const c = new Replica("c", 21n, page);
-    const d = new Replica("d", 22n, page);
+    const c = new Replica("c", 21n, { from: page });
+    const d = new Replica("d", 22n, { from: page });
     connect([a, c, d]);
     for (const replica of [c, d]) {
       expect(replica.state.doc.toJSON()).toEqual({
@@ -1031,7 +1089,9 @@ describe("content that the schema refuses", () => {
     const itemsInLoro = (replica: Replica) =>
       (blocksInLoro(replica)[1] as { children: unknown[] }).children.length;
     expect(itemsInLoro(a)).toBe(0);
-    const c = new Replica("c", 21n, a.doc.export({ mode: "snapshot" }));
+    const c = new Replica("c", 21n, {
+      from: a.doc.export({ mode: "snapshot" }),
+    });
     expect(c.state.doc.child(1).toJSON()).toEqual({
       type: "bulletList",
       content: [{ type: "listItem", content: [{ type: "paragraph" }] }],
@@ -1039,6 +1099,306 @@ describe("content that the schema refuses", () => {
     expect(itemsInLoro(c)).toBe(0);
     expect(c.undo()).toBe(false);
   });
+});
+
+// Devices on different versions of the app edit the same document: one has a
+// block type, an inline node or a mark that the schema of another lacks.
+// Whoever cannot show some content leaves it in Loro for everyone, and edits
+// around it as if it were not there.
+describe("content this schema cannot show", () => {
+  const orders: [string, bigint, bigint][] = [
+    ["the older version has the lower peer id", 11n, 12n],
+    ["the newer version has the lower peer id", 12n, 11n],
+  ];
+  /** a runs the schema of these tests, b a newer one. */
+  const versions = (ia: bigint, ib: bigint) =>
+    pair(ia, ib, { b: { schema: newer } });
+  const agree = (a: Replica, b: Replica, where: string) => {
+    settle([a, b]);
+    a.check(where);
+    b.check(where);
+    expect(a.doc.getMap("doc").toJSON(), where).toEqual(
+      b.doc.getMap("doc").toJSON(),
+    );
+  };
+  const quiet = () => vi.spyOn(console, "error").mockImplementation(() => {});
+  /** Select all the text one sees, and delete it. */
+  const deleteAll = (replica: Replica) =>
+    replica.dispatch(
+      replica.state.tr
+        .setSelection(
+          TextSelection.create(
+            replica.state.doc,
+            1,
+            replica.state.doc.content.size - 1,
+          ),
+        )
+        .deleteSelection(),
+    );
+
+  for (const [order, ia, ib] of orders) {
+    describe(`a mark (${order})`, () => {
+      const underlined = (): [Replica, Replica] => {
+        const [a, b] = versions(ia, ib);
+        a.fill(p("one two"));
+        settle([a, b]);
+        b.dispatch(
+          b.state.tr.addMark(1 + 4, 1 + 7, newer.marks.underline.create()),
+        );
+        settle([a, b]);
+        return [a, b];
+      };
+      const runs = (replica: Replica) => replica.state.doc.child(0).toJSON();
+
+      it("shows the text under a mark it does not have, and keeps both when it types in the block", () => {
+        const errors = quiet();
+        const [a, b] = underlined();
+        expect(a.text).toBe("one two");
+        a.caretAt(1);
+        a.type("X");
+        agree(a, b, "after a typed");
+        expect(a.text).toBe("Xone two");
+        expect(runs(b)).toEqual({
+          type: "paragraph",
+          content: [
+            { type: "text", text: "Xone " },
+            { type: "text", text: "two", marks: [{ type: "underline" }] },
+          ],
+        });
+        expect(errors).not.toHaveBeenCalled();
+        errors.mockRestore();
+      });
+
+      it("leaves a mark it does not have when it makes the text bold, then plain again", () => {
+        const [a, b] = underlined();
+        a.dispatch(a.state.tr.addMark(1, 1 + 7, schema.marks.bold.create()));
+        agree(a, b, "after bold");
+        expect(runs(b)).toEqual({
+          type: "paragraph",
+          content: [
+            { type: "text", text: "one ", marks: [{ type: "bold" }] },
+            {
+              type: "text",
+              text: "two",
+              marks: [{ type: "bold" }, { type: "underline" }],
+            },
+          ],
+        });
+        a.dispatch(a.state.tr.removeMark(1, 1 + 7, schema.marks.bold));
+        agree(a, b, "after plain");
+        expect(runs(b)).toEqual({
+          type: "paragraph",
+          content: [
+            { type: "text", text: "one " },
+            { type: "text", text: "two", marks: [{ type: "underline" }] },
+          ],
+        });
+      });
+
+      it("brings back text under a mark it does not have, with the mark, when it undoes deleting it", () => {
+        const errors = quiet();
+        const [a, b] = underlined();
+        a.dispatch(a.state.tr.delete(1 + 3, 1 + 7));
+        agree(a, b, "after a deleted");
+        expect(b.text).toBe("one");
+        expect(a.undo()).toBe(true);
+        agree(a, b, "after a undid");
+        expect(a.text).toBe("one two");
+        expect(runs(b)).toEqual({
+          type: "paragraph",
+          content: [
+            { type: "text", text: "one " },
+            { type: "text", text: "two", marks: [{ type: "underline" }] },
+          ],
+        });
+        expect(errors).not.toHaveBeenCalled();
+        errors.mockRestore();
+      });
+
+      it("gives what it types inside text under a mark it does not have that mark, for the others", () => {
+        const [a, b] = underlined();
+        a.caretAt(1 + 6); // tw|o
+        a.type("X");
+        agree(a, b, "after a typed");
+        expect(a.text).toBe("one twXo");
+        expect(runs(b)).toEqual({
+          type: "paragraph",
+          content: [
+            { type: "text", text: "one " },
+            { type: "text", text: "twXo", marks: [{ type: "underline" }] },
+          ],
+        });
+        // The caret of a stays after what it typed.
+        expect(a.state.selection.head).toBe(1 + 7);
+      });
+    });
+
+    describe(`a block (${order})`, () => {
+      /** "one", a quote b adds, "two". */
+      const quoted = (): [Replica, Replica] => {
+        const [a, b] = versions(ia, ib);
+        a.fill(p("one"), p("two"));
+        settle([a, b]);
+        b.dispatch(
+          b.state.tr.insert(
+            5,
+            newer.node("quote", null, [newer.text("quoted")]),
+          ),
+        );
+        settle([a, b]);
+        return [a, b];
+      };
+      const blocks = (replica: Replica) =>
+        (replica.doc.getMap("doc").get("children") as LoroList).length;
+
+      it("keeps a block of a type it does not have when it types in the block before it", () => {
+        const errors = quiet();
+        const [a, b] = quoted();
+        expect(a.text).toBe("one\ntwo");
+        expect(b.text).toBe("one\nquoted\ntwo");
+        a.caretAt(1 + 3);
+        a.type("!");
+        agree(a, b, "after a typed");
+        expect(a.text).toBe("one!\ntwo");
+        expect(b.text).toBe("one!\nquoted\ntwo");
+        expect(blocks(a)).toBe(3);
+        expect(errors).not.toHaveBeenCalled();
+        errors.mockRestore();
+      });
+
+      it("keeps it when it types in the block after it, and when it deletes everything it sees", () => {
+        const [a, b] = quoted();
+        a.caretAt(6 + 3);
+        a.type("!");
+        agree(a, b, "after a typed");
+        expect(b.text).toBe("one\nquoted\ntwo!");
+        deleteAll(a);
+        agree(a, b, "after a deleted all it sees");
+        expect(a.text).toBe("");
+        expect(b.text).toBe("\nquoted");
+      });
+
+      it("puts a block it adds between the block before the quote and the one after, after the quote", () => {
+        const [a, b] = quoted();
+        a.caretAt(1 + 3);
+        a.dispatch(a.state.tr.split(a.state.selection.from));
+        a.type("new");
+        agree(a, b, "after a pressed Enter and typed");
+        expect(a.text).toBe("one\nnew\ntwo");
+        expect(b.text).toBe("one\nquoted\nnew\ntwo");
+        expect(a.state.selection.head).toBe(5 + 1 + 3);
+      });
+
+      it("keeps its caret in its text while the other types in the quote and adds another before it", () => {
+        const [a, b] = quoted();
+        a.caretAt(6 + 2); // tw|o
+        b.caretAt(6 + 6); // quoted|
+        b.type(" more");
+        agree(a, b, "after b typed in the quote");
+        expect(a.state.selection.head).toBe(6 + 2);
+        b.dispatch(
+          b.state.tr.insert(
+            5,
+            newer.node("quote", null, [newer.text("again")]),
+          ),
+        );
+        agree(a, b, "after b added a quote");
+        expect(b.text).toBe("one\nagain\nquoted more\ntwo");
+        expect(a.state.selection.head).toBe(6 + 2);
+      });
+
+      it("keeps the caret of the other in its text when it types before it", () => {
+        const [a, b] = quoted();
+        b.caretAt(14 + 2); // tw|o, after the quote
+        a.caretAt(1);
+        a.type("X");
+        agree(a, b, "after a typed");
+        expect(b.state.selection.head).toBe(15 + 2);
+      });
+
+      it("sends a cursor that the other finds where it is, and finds the cursor of the other", () => {
+        const [a, b] = quoted();
+        const cursorOf = (replica: Replica, pos: number) =>
+          convertPmSelectionToCursors(
+            replica.state.doc,
+            { anchor: pos, head: pos } as Selection,
+            loroSyncPluginKey.getState(replica.state)!,
+          ).anchor!;
+        const find = (replica: Replica, cursor: Cursor) =>
+          locateCursor(
+            cursor,
+            replica.doc,
+            loroSyncPluginKey.getState(replica.state)!.mapping,
+          )?.pos;
+        // tw|o: after the quote for b, right after "one" for a.
+        expect(find(b, cursorOf(a, 6 + 2))).toBe(14 + 2);
+        expect(find(a, cursorOf(b, 14 + 2))).toBe(6 + 2);
+        // |two
+        expect(find(b, cursorOf(a, 6))).toBe(14);
+        expect(find(a, cursorOf(b, 14))).toBe(6);
+        // Between two blocks: the quote stays after "one".
+        expect(find(b, cursorOf(a, 5))).toBe(13);
+        expect(find(a, cursorOf(b, 5))).toBe(5);
+        expect(find(a, cursorOf(b, 13))).toBe(5);
+        // In the quote: nowhere a can show.
+        expect(find(a, cursorOf(b, 6 + 3))).toBeUndefined();
+      });
+
+      it("shows an empty paragraph when the only block is one it cannot show, and writes what it types after that block", () => {
+        const [a, b] = versions(ia, ib);
+        b.fill(newer.node("quote", null, [newer.text("quoted")]));
+        settle([a, b]);
+        expect(a.state.doc.toJSON()).toEqual({
+          type: "doc",
+          content: [{ type: "paragraph" }],
+        });
+        expect(blocks(a)).toBe(1);
+        a.caretAt(1);
+        a.type("hi");
+        agree(a, b, "after a typed");
+        expect(a.text).toBe("hi");
+        expect(b.text).toBe("quoted\nhi");
+      });
+
+      it("keeps the quote when it undoes what it did around it", () => {
+        const [a, b] = quoted();
+        a.caretAt(6 + 3);
+        a.type("!");
+        settle([a, b]);
+        deleteAll(a);
+        settle([a, b]);
+        expect(a.undo()).toBe(true);
+        agree(a, b, "after the first undo");
+        expect(a.text).toBe("one\ntwo!");
+        expect(b.text).toBe("one\nquoted\ntwo!");
+        expect(a.undo()).toBe(true);
+        agree(a, b, "after the second undo");
+        expect(b.text).toBe("one\nquoted\ntwo");
+      });
+    });
+
+    describe(`an inline node (${order})`, () => {
+      it("keeps an inline node of a type it does not have when it types around it", () => {
+        const errors = quiet();
+        const [a, b] = versions(ia, ib);
+        a.fill(p("one two"));
+        settle([a, b]);
+        b.dispatch(b.state.tr.insert(1 + 4, newer.nodes.tag.create()));
+        settle([a, b]);
+        expect(a.text).toBe("one two");
+        a.caretAt(1 + 7);
+        a.type("!");
+        a.caretAt(1);
+        a.type("X");
+        agree(a, b, "after a typed");
+        expect(a.text).toBe("Xone two!");
+        expect(b.inside()).toEqual([["Xone ", "@", "two!"]]);
+        expect(a.state.selection.head).toBe(2);
+        expect(errors).not.toHaveBeenCalled();
+        errors.mockRestore();
+      });
+    });
+  }
 });
 
 describe("undo", () => {
