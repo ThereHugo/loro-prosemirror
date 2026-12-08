@@ -116,17 +116,15 @@ export const LoroUndoPlugin = (props: LoroUndoPluginProps): Plugin => {
           cursors,
         };
       });
-      undoManager.setOnPop((isUndo, meta, _counterRange) => {
+      undoManager.setOnPop((_isUndo, meta, _counterRange) => {
         // After this call, the `onPush` will be called immediately.
         // The immediate `onPush` will contain the inverse operations that undone the effect caused by the current `onPop`
         const loroState = loroSyncPluginKey.getState(view.state);
         if (loroState?.doc == null) {
           return;
         }
-        if (
-          !isUndo &&
-          loroUndoPluginKey.getState(view.state)?.isRedoing.current
-        ) {
+        const undoState = loroUndoPluginKey.getState(view.state);
+        if (undoState?.isRedoing.current) {
           // The cursors kept with a step that was undone are those of the
           // selection after the undo: they point at where the text that
           // comes back was not yet. The sync plugin puts the caret at the
@@ -142,7 +140,6 @@ export const LoroUndoPlugin = (props: LoroUndoPluginProps): Plugin => {
         // Not from inside the undo manager's call: `onPush` runs right after
         // this one and reads the selection for the step it keeps.
         const restore = () => syncCursorsToPmSelection(view, anchor, focus);
-        const undoState = loroUndoPluginKey.getState(view.state);
         if (undoState?.isUndoing.current) {
           // The `undo` or `redo` command is running: it sets the selection
           // as soon as the undo manager returns.
@@ -210,7 +207,6 @@ export const redo: Command = (state, dispatch): boolean => {
 function run(undoState: LoroUndoPluginState, what: "undo" | "redo"): boolean {
   undoState.isUndoing.current = true;
   undoState.isRedoing.current = what === "redo";
-  undoState.afterUndo.current = null;
   try {
     return what === "redo"
       ? undoState.undoManager.redo()
@@ -219,7 +215,7 @@ function run(undoState: LoroUndoPluginState, what: "undo" | "redo"): boolean {
     undoState.isUndoing.current = false;
     undoState.isRedoing.current = false;
     // Set by `onPop`, inside the call above.
-    const restore = undoState.afterUndo.current as (() => void) | null;
+    const restore = undoState.afterUndo.current;
     undoState.afterUndo.current = null;
     restore?.();
   }

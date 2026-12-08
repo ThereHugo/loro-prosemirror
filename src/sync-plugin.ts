@@ -270,21 +270,14 @@ function replaceChanged(
       // Only its text did: replace only that text. The caret of someone who
       // is typing in this block, the decorations and the composition in
       // progress then stay where they are.
-      const diffStart = was.content.findDiffStart(now.content);
-      const diffEnd = was.content.findDiffEnd(now.content);
-      if (diffStart == null || diffEnd == null) {
+      const span = changedSpan(was.content, now.content);
+      if (span == null) {
         return null;
       }
-      let { a: endWas, b: endNow } = diffEnd;
-      const overlap = diffStart - Math.min(endWas, endNow);
-      if (overlap > 0) {
-        endWas += overlap;
-        endNow += overlap;
-      }
       tr.replace(
-        from + 1 + diffStart,
-        from + 1 + endWas,
-        now.slice(diffStart, endNow),
+        from + 1 + span.start,
+        from + 1 + span.was,
+        now.slice(span.start, span.now),
       );
       return { from, oldTo: from + was.nodeSize, newTo: from + now.nodeSize };
     }
@@ -513,17 +506,12 @@ function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
     // the selection back where it was before the change. A redo has no such
     // place to go back to: what it writes is new to the Loro document.
     if (loroUndoPluginKey.getState(editorState)?.isRedoing.current) {
-      const typed = endOfTextChange(
-        event,
-        state.doc as LoroDocType,
-        mapping,
-        root.id,
-      );
-      const end = typed
-        ? typed.pos
-        : endOfChange(editorState.doc, tr.doc, editorState.selection.head, () =>
-            endOfAddedBlocks(event, state.doc as LoroDocType, mapping, root.id),
-          );
+      const doc = state.doc as LoroDocType;
+      const end =
+        endOfTextChange(event, doc, mapping, root.id) ??
+        endOfChange(editorState.doc, tr.doc, editorState.selection.head, () =>
+          endOfAddedBlocks(event, doc, mapping, root.id),
+        );
       if (end != null && end >= 0 && end <= tr.doc.content.size) {
         tr.setSelection(Selection.near(tr.doc.resolve(end), -1));
       }
@@ -561,35 +549,68 @@ function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
 }
 
 /**
+ * What changed between two fragments: [start, was) of `a` became
+ * [start, now) of `b`. The two ends are found from the back: where they come
+ * before `start`, the change is next to content like itself, can be read in
+ * more than one way, and is given here as the reading that is furthest back.
+ * It can be slid towards the front by up to `overlap`. Null when nothing
+ * changed.
+ */
+function changedSpan(
+  a: Fragment,
+  b: Fragment,
+): { start: number; was: number; now: number; overlap: number } | null {
+  const start = a.findDiffStart(b);
+  const end = a.findDiffEnd(b);
+  if (start == null || end == null) {
+    return null;
+  }
+  const overlap = Math.max(0, start - Math.min(end.a, end.b));
+  return { start, was: end.a + overlap, now: end.b + overlap, overlap };
+}
+
+/**
+ * The index after the last item a delta wrote, or removed when `removals`
+ * count. Null when it did neither.
+ */
+function endOfDelta(
+  delta: { retain?: number; insert?: { length: number } }[],
+  removals: boolean,
+): number | null {
+  let index = 0;
+  let last: number | null = null;
+  for (const change of delta) {
+    if (change.retain != null) {
+      index += change.retain;
+    } else if (change.insert != null) {
+      index += change.insert.length;
+      last = index;
+    } else if (removals) {
+      last = index;
+    }
+  }
+  return last;
+}
+
+/**
  * Where the caret belongs after a redo that changed nothing but the content
  * of texts: after the last character it wrote or removed, which the event
- * tells exactly. `pos` is null when it changed only marks: the selection then
- * stays on its text. Returns null for a redo that changed anything else, such
- * as a block that was added: `endOfChange` then reads it from the documents.
+ * tells exactly. Null for a redo that changed anything else, such as a block
+ * that was added, and for one that changed only marks: `endOfChange` then
+ * reads it from the documents.
  */
 function endOfTextChange(
   event: LoroEventBatch,
   doc: LoroDocType,
   mapping: LoroNodeMapping,
   rootId: ContainerID,
-): { pos: number | null } | null {
+): number | null {
+  if (event.events.some(({ diff }) => diff.type !== "text")) {
+    return null;
+  }
   let end: number | null = null;
   for (const { target, diff } of event.events) {
-    if (diff.type !== "text") {
-      return null;
-    }
-    let index = 0;
-    let last: number | null = null;
-    for (const change of diff.diff) {
-      if (change.retain != null) {
-        index += change.retain;
-      } else if (change.insert != null) {
-        index += change.insert.length;
-        last = index;
-      } else {
-        last = index;
-      }
-    }
+    const last = diff.type === "text" ? endOfDelta(diff.diff, true) : null;
     if (last == null) {
       continue;
     }
@@ -600,7 +621,7 @@ function endOfTextChange(
     // The furthest in the document, when the redo wrote at several places.
     end = Math.max(end ?? 0, pos);
   }
-  return { pos: end };
+  return end;
 }
 
 /**
@@ -616,19 +637,7 @@ function endOfAddedBlocks(
 ): number | null {
   let end: number | null = null;
   for (const { target, diff } of event.events) {
-    if (diff.type !== "list") {
-      continue;
-    }
-    let index = 0;
-    let last: number | null = null;
-    for (const change of diff.diff) {
-      if (change.retain != null) {
-        index += change.retain;
-      } else if (change.insert != null) {
-        index += change.insert.length;
-        last = index;
-      }
-    }
+    const last = diff.type === "list" ? endOfDelta(diff.diff, false) : null;
     if (last == null) {
       continue;
     }
@@ -658,17 +667,11 @@ function endOfChange(
   caret: number,
   added: () => number | null,
 ): number | null {
-  const start = before.content.findDiffStart(after.content);
-  const end = before.content.findDiffEnd(after.content);
-  if (start == null || end == null) {
+  const span = changedSpan(before.content, after.content);
+  if (span == null) {
     return null;
   }
-  // [start, was) of `before` became [start, now) of `after`. The two ends
-  // were found from the back: where they come before `start`, the change is
-  // next to content like itself, and can be slid back by up to `overlap`.
-  const overlap = Math.max(0, start - Math.min(end.a, end.b));
-  const was = end.a + overlap;
-  const now = end.b + overlap;
+  const { start, was, now, overlap } = span;
   // The same textblocks with the same text, in the same order: no text was
   // written or removed and no block added. An empty block that was added
   // shows as one more line.
