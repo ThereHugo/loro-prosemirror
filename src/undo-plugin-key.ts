@@ -16,8 +16,12 @@ export interface LoroUndoPluginState {
   canRedo: boolean;
   /** True for the time the `undo` or `redo` command runs the undo manager. */
   isUndoing: { current: boolean };
-  /** True for the time the `redo` command runs the undo manager's redo. */
-  isRedoing: { current: boolean };
+  /**
+   * Set for the time the `redo` command runs the undo manager's redo. `caret`
+   * is where the caret was before the change that is redone, as a position
+   * in the document before the redo, when that is known.
+   */
+  redoing: { current: { caret: number | null } | null };
   /** What the `undo` or `redo` command does once the undo manager returns. */
   afterUndo: { current: (() => void) | null };
 }

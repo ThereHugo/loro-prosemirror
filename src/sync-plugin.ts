@@ -505,12 +505,16 @@ function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
     // An undo or a redo of this editor. After an undo the undo plugin puts
     // the selection back where it was before the change. A redo has no such
     // place to go back to: what it writes is new to the Loro document.
-    if (loroUndoPluginKey.getState(editorState)?.isRedoing.current) {
+    const redoing = loroUndoPluginKey.getState(editorState)?.redoing.current;
+    if (redoing) {
       const doc = state.doc as LoroDocType;
       const end =
         endOfTextChange(event, doc, mapping, root.id) ??
-        endOfChange(editorState.doc, tr.doc, editorState.selection.head, () =>
-          endOfAddedBlocks(event, doc, mapping, root.id),
+        endOfChange(
+          editorState.doc,
+          tr.doc,
+          redoing.caret ?? editorState.selection.head,
+          () => endOfAddedBlocks(event, doc, mapping, root.id),
         );
       if (end != null && end >= 0 && end <= tr.doc.content.size) {
         tr.setSelection(Selection.near(tr.doc.resolve(end), -1));
@@ -654,12 +658,14 @@ function endOfAddedBlocks(
  * as a position in `after`. Null when it changed no text, only marks or the
  * way the blocks are nested: the selection then stays on its text.
  *
- * `caret` is where the caret was in `before`. It settles a change that can be
- * read in more than one way: an "a" added to "aa" is the same document
- * whichever "a" is the new one, and so is an empty paragraph added before or
- * after a boundary between blocks. The reading that starts or ends at the
- * caret is the one that happened there. When the caret is somewhere else,
- * `added` is asked for the end of the blocks the redo added.
+ * `caret` is a position in `before`: where the caret was before the change
+ * that is redone, which the undo left with the redo step, or failing that
+ * where the caret is now. It settles a change that can be read in more than
+ * one way: an "a" added to "aa" is the same document whichever "a" is the new
+ * one, and so is an empty paragraph added before or after a boundary between
+ * blocks. The reading that starts or ends at the caret is the one that
+ * happened there. When the caret is somewhere else, `added` is asked for the
+ * end of the blocks the redo added.
  */
 function endOfChange(
   before: Node,
