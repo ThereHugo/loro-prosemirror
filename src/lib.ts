@@ -144,7 +144,7 @@ function childIdsOf(mapping: LoroNodeMapping): Map<ContainerID, ContainerID[]> {
 /** The write path changed a list of children: keep the ids read from it in step. */
 function childrenSpliced(
   mapping: LoroNodeMapping,
-  list: LoroList,
+  list: { id: ContainerID },
   index: number,
   removed: number,
   added: ContainerID[] = [],
@@ -154,6 +154,141 @@ function childrenSpliced(
     return;
   }
   lists.get(list.id)?.splice(index, removed, ...added);
+}
+
+/**
+ * The children of each list of children, for each mapping, that build to
+ * nothing with this schema: a block or an inline node of a type it does not
+ * have, because someone on another version of the app added it, or one it
+ * cannot complete. The editor does not show them. The write path and the
+ * cursors read the list without them, so that whoever cannot see them never
+ * deletes them. Kept in step by `createChildrenFromLoro`, which builds every
+ * such child again each time it builds the list.
+ */
+const HIDDEN_CHILDREN = new WeakMap<
+  LoroNodeMapping,
+  Map<ContainerID, Set<ContainerID>>
+>();
+
+/** A list of children, as the write path and the cursors read it. */
+export interface ChildList {
+  readonly id: ContainerID;
+  readonly length: number;
+  get(index: number): LoroMap<LoroNodeContainerType> | LoroText | undefined;
+  toArray(): (LoroMap<LoroNodeContainerType> | LoroText)[];
+  delete(index: number, count: number): void;
+  insertContainer<C extends LoroMap | LoroText>(index: number, child: C): C;
+}
+
+/**
+ * A list of children without those that build to nothing. Its indices are
+ * those of the children the editor shows. What is inserted at an index goes
+ * right before the child shown there, or at the end: a child the editor does
+ * not show stays right after the one it followed.
+ */
+class ShownChildren implements ChildList {
+  /** The index in the list of each child that is shown. */
+  private readonly shown: number[] = [];
+
+  constructor(
+    private readonly list: LoroChildrenListType,
+    hidden: Set<ContainerID>,
+    private readonly mapping: LoroNodeMapping,
+  ) {
+    list.toArray().forEach((child, index) => {
+      if (!(isContainer(child) && hidden.has(child.id))) {
+        this.shown.push(index);
+      }
+    });
+  }
+
+  get id(): ContainerID {
+    return this.list.id;
+  }
+
+  get length(): number {
+    return this.shown.length;
+  }
+
+  /** The index in the list of what is at `index` here, or is inserted there. */
+  indexInList(index: number): number {
+    return index < this.shown.length ? this.shown[index] : this.list.length;
+  }
+
+  get(index: number) {
+    return index < this.shown.length
+      ? this.list.get(this.shown[index])
+      : undefined;
+  }
+
+  toArray() {
+    return this.shown.map((index) => this.list.get(index));
+  }
+
+  delete(index: number, count: number): void {
+    // The ids read from the list would be kept in step by the indices of
+    // this view: they are read again instead.
+    CHILD_IDS.get(this.mapping)?.delete(this.list.id);
+    for (let k = index + count - 1; k >= index; k--) {
+      this.list.delete(this.shown[k], 1);
+    }
+    this.shown.splice(index, count);
+    for (let k = index; k < this.shown.length; k++) {
+      this.shown[k] -= count;
+    }
+  }
+
+  insertContainer<C extends LoroMap | LoroText>(index: number, child: C): C {
+    CHILD_IDS.get(this.mapping)?.delete(this.list.id);
+    const at = this.indexInList(index);
+    const made = this.list.insertContainer(at, child) as C;
+    for (let k = index; k < this.shown.length; k++) {
+      this.shown[k] += 1;
+    }
+    this.shown.splice(index, 0, at);
+    return made;
+  }
+}
+
+/** A list of children as this editor shows it. */
+export function shownChildren(
+  list: LoroChildrenListType,
+  mapping: LoroNodeMapping,
+): ChildList {
+  const hidden = HIDDEN_CHILDREN.get(mapping)?.get(list.id);
+  return hidden == null
+    ? (list as unknown as ChildList)
+    : new ShownChildren(list, hidden, mapping);
+}
+
+/** Where an index of the children the editor shows is in the list itself. */
+export function childListIndex(
+  list: LoroList,
+  mapping: LoroNodeMapping,
+  index: number,
+): number {
+  const shown = shownChildren(list as LoroChildrenListType, mapping);
+  return shown instanceof ShownChildren ? shown.indexInList(index) : index;
+}
+
+/** Whether a list holds children that the editor does not show. */
+export function hasHiddenChildren(
+  list: { id: ContainerID },
+  mapping: LoroNodeMapping,
+): boolean {
+  return HIDDEN_CHILDREN.get(mapping)?.has(list.id) ?? false;
+}
+
+/** Whether a child of a list is one that the editor does not show. */
+export function isHiddenChild(
+  list: { id: ContainerID },
+  mapping: LoroNodeMapping,
+  child: unknown,
+): boolean {
+  return (
+    isContainer(child) &&
+    (HIDDEN_CHILDREN.get(mapping)?.get(list.id)?.has(child.id) ?? false)
+  );
 }
 
 /**
@@ -216,44 +351,57 @@ export function createNodeFromLoroObj(
 
     const mappedChildren = createChildrenFromLoro(schema, children, mapping);
 
-    try {
-      retval = schema.node(nodeName, attributes.toJSON(), mappedChildren);
-    } catch (e) {
-      // An error occurred while creating the node.
-      // This is probably a result of a concurrent action: two people each
-      // deleted one of the last two blocks, and the document is left with
-      // none. Keep the node, with what the schema requires added to it.
-      retval =
-        schema.nodes[nodeName]?.createAndFill(
-          attributes.toJSON(),
-          mappedChildren,
-        ) ?? null;
-      if (retval == null) {
-        console.error(e);
-      } else {
-        markFilled(retval);
+    const type = schema.nodes[nodeName];
+    if (type == null) {
+      // A type this schema does not have, from another version of the app.
+      // It is not shown, and kept in Loro: see `HIDDEN_CHILDREN`.
+      retval = null;
+    } else {
+      try {
+        retval = schema.node(type, attributes.toJSON(), mappedChildren);
+      } catch (e) {
+        // An error occurred while creating the node.
+        // This is probably a result of a concurrent action: two people each
+        // deleted one of the last two blocks, and the document is left with
+        // none. Keep the node, with what the schema requires added to it.
+        try {
+          retval = type.createAndFill(attributes.toJSON(), mappedChildren);
+        } catch {
+          retval = null;
+        }
+        if (retval == null) {
+          console.error(e);
+        } else {
+          markFilled(retval);
+        }
       }
     }
   } else if (obj instanceof LoroText) {
-    retval = [];
+    const nodes: Node[] = [];
     for (const delta of obj.toDelta()) {
-      if (delta.insert == null) {
+      if (!delta.insert) {
         continue;
       }
-
-      try {
-        const marks = [];
-        for (const [markName, mark] of Object.entries(delta.attributes ?? {})) {
-          const markAttrs = valueToAttrs(mark);
-          marks.push(schema.mark(markName, markAttrs ?? undefined));
-        }
-        retval.push(schema.text(delta.insert, marks));
-      } catch (e) {
-        // An error occurred while creating the node.
-        // This is probably a result of a concurrent action.
-        console.error(e);
+      // The text is shown whatever its marks. A mark this schema does not
+      // have is not, and is kept in Loro: see `shownStyles`.
+      const node = schema.text(
+        delta.insert,
+        Object.entries(delta.attributes ?? {}).flatMap(
+          ([name, value]) => markFromStyle(schema, name, value) ?? [],
+        ),
+      );
+      // Runs that differ only by marks that are not shown are one run here.
+      const last = nodes[nodes.length - 1];
+      if (last != null && Mark.sameSet(last.marks, node.marks)) {
+        nodes[nodes.length - 1] = schema.text(
+          last.text! + node.text!,
+          node.marks,
+        );
+      } else {
+        nodes.push(node);
       }
     }
+    retval = nodes;
   } else {
     /* v8 ignore next */
     throw new Error("Invalid LoroType");
@@ -281,19 +429,37 @@ function createChildrenFromLoro(
   const listId = children.id;
   const ids = lists.get(listId);
   const nodes: Node[] = [];
-  const add = (built: Node | Node[] | null) => {
+  const hidden = new Set<ContainerID>();
+  const add = (built: Node | Node[] | null, id: ContainerID) => {
     if (Array.isArray(built)) {
       nodes.push(...built);
     } else if (built != null) {
       nodes.push(built);
+    } else {
+      hidden.add(id);
     }
+  };
+  // Every child that is not known is built here, so that what is hidden is
+  // known again with each build of the list.
+  const done = () => {
+    let all = HIDDEN_CHILDREN.get(mapping);
+    if (hidden.size > 0) {
+      if (all == null) {
+        all = new Map();
+        HIDDEN_CHILDREN.set(mapping, all);
+      }
+      all.set(listId, hidden);
+    } else {
+      all?.delete(listId);
+    }
+    return nodes;
   };
   if (ids != null && ids.length === children.length) {
     let inStep = true;
     for (let index = 0; index < ids.length && inStep; index++) {
       const known = mapping.get(ids[index]);
       if (known != null) {
-        add(known);
+        add(known, ids[index]);
         continue;
       }
       const child = children.get(index) as LoroContainer | undefined;
@@ -302,12 +468,13 @@ function createChildrenFromLoro(
         inStep = false;
         break;
       }
-      add(createNodeFromLoroObj(schema, child as any, mapping));
+      add(createNodeFromLoroObj(schema, child as any, mapping), child.id);
     }
     if (inStep) {
-      return nodes;
+      return done();
     }
     nodes.length = 0;
+    hidden.clear();
   }
   const all = children.toArray();
   lists.set(
@@ -315,13 +482,16 @@ function createChildrenFromLoro(
     all.map((child) => (child as LoroContainer).id),
   );
   for (const child of all) {
-    add(createNodeFromLoroObj(schema, child as any, mapping));
+    add(
+      createNodeFromLoroObj(schema, child as any, mapping),
+      (child as LoroContainer).id,
+    );
   }
-  return nodes;
+  return done();
 }
 
 export function createLoroChild(
-  parentList: LoroChildrenListType,
+  parentList: ChildList | LoroList,
   pos: number | null,
   nodeOrNodeList: Node | Node[],
   mapping: LoroNodeMapping,
@@ -332,13 +502,14 @@ export function createLoroChild(
 }
 
 export function createLoroText(
-  parentList: LoroList,
+  parentList: ChildList | LoroList,
   pos: number | null,
   nodes: Node[],
   mapping: LoroNodeMapping,
 ): LoroText {
-  const index = pos ?? parentList.length;
-  const obj = parentList.insertContainer(index, new LoroText()).getAttached()!;
+  const list = parentList as ChildList;
+  const index = pos ?? list.length;
+  const obj = list.insertContainer(index, new LoroText()).getAttached()!;
   childrenSpliced(mapping, parentList, index, 0, [obj.id]);
 
   const delta: Delta<string>[] = nodes.map((node) => ({
@@ -382,7 +553,7 @@ export function updateLoroText(
   // change would emit style ops on every keystroke. After the text diff above,
   // inserts already inherit the styles configured by `configLoroTextStyle`, so
   // typing, deleting, and plain pastes need no style ops at all.
-  const styles = diffTextStyles(obj.toDelta(), content);
+  const styles = diffTextStyles(nodes[0].type.schema, obj.toDelta(), content);
   if (styles != null) {
     obj.applyDelta(styles);
   }
@@ -466,6 +637,7 @@ export function updateLoroTexts(
   for (const text of texts) {
     const length = text.length;
     const styles = diffTextStyles(
+      nodes[0].type.schema,
       text.toDelta(),
       sliceTextRuns(content, offset, offset + length),
     );
@@ -494,6 +666,7 @@ function clearLoroTexts(texts: LoroText[], mapping: LoroNodeMapping) {
  * already be equal. Returns null when the styles already agree everywhere.
  */
 function diffTextStyles(
+  schema: Schema,
   current: Delta<string>[],
   content: { insert: string; attributes: { [key: string]: Attrs } }[],
 ): Delta<string>[] | null {
@@ -516,7 +689,7 @@ function diffTextStyles(
     );
     if (length > 0) {
       const patch = attributesPatch(
-        currentRun.attributes ?? {},
+        shownStyles(schema, currentRun.attributes),
         contentRun.attributes,
       );
       styles.push(
@@ -578,6 +751,44 @@ function nodeMarksToAttributes(marks: readonly Mark[]): {
   return pattrs;
 }
 
+/**
+ * The mark a style of a LoroText stands for, or null when this schema cannot
+ * show it: it has no mark of that name, because another version of the app
+ * wrote it, or the value does not make a mark of it.
+ */
+function markFromStyle(
+  schema: Schema,
+  name: string,
+  value: Value | Attrs | null | undefined,
+): Mark | null {
+  const type = schema.marks[name];
+  if (type == null || value == null) {
+    return null;
+  }
+  try {
+    return type.create(valueToAttrs(value));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The styles of a run of a LoroText that this schema shows. The others are
+ * left as they are: nobody who cannot see them removes them.
+ */
+function shownStyles(
+  schema: Schema,
+  attributes: { [key: string]: Value | Attrs } | undefined,
+): { [key: string]: Value | Attrs } {
+  const shown: { [key: string]: Value | Attrs } = {};
+  for (const [name, value] of Object.entries(attributes ?? {})) {
+    if (markFromStyle(schema, name, value) != null) {
+      shown[name] = value;
+    }
+  }
+  return shown;
+}
+
 function valueToAttrs(value: Value | Attrs | null | undefined): Attrs | null {
   if (
     value != null &&
@@ -590,33 +801,28 @@ function valueToAttrs(value: Value | Attrs | null | undefined): Attrs | null {
   return null;
 }
 
+/** Whether a LoroText reads as these text nodes, in the marks they can have. */
 function eqLoroTextNodes(obj: LoroText, nodes: Node[]) {
-  const delta = obj.toDelta();
-  return (
-    delta.length === nodes.length &&
-    delta.every(
-      (delta, i) =>
-        delta.insert === nodes[i].text &&
-        Object.keys(delta.attributes || {}).length === nodes[i].marks.length &&
-        nodes[i].marks.every((mark) => {
-          const attrs = valueToAttrs((delta.attributes || {})[mark.type.name]);
-          return attrs != null && eqAttrs(attrs, mark.attrs);
-        }),
-    )
-  );
+  return eqLoroTextsNodes([obj], nodes);
 }
 
 // TODO: extract code about equality into a single file
 /**
  * Whether the loro object is equal to the node.
  */
-function eqLoroObjNode(obj: LoroType, node: Node | Node[]): boolean {
+function eqLoroObjNode(
+  obj: LoroType,
+  node: Node | Node[],
+  mapping: LoroNodeMapping,
+): boolean {
   if (obj instanceof LoroMap) {
     if (Array.isArray(node) || !eqNodeName(obj, node)) {
       return false;
     }
 
-    const loroChildren = groupLoroChildren(getLoroMapChildren(obj));
+    const loroChildren = groupLoroChildren(
+      shownChildren(getLoroMapChildren(obj), mapping),
+    );
     const normalizedContent = normalizeNodeContent(node);
     return (
       loroChildren.length === normalizedContent.length &&
@@ -624,7 +830,7 @@ function eqLoroObjNode(obj: LoroType, node: Node | Node[]): boolean {
       normalizedContent.every((childNode, i) => {
         const loroChild = loroChildren[i];
         if (!("texts" in loroChild)) {
-          return eqLoroObjNode(loroChild.node, childNode);
+          return eqLoroObjNode(loroChild.node, childNode, mapping);
         }
         return (
           Array.isArray(childNode) &&
@@ -647,7 +853,7 @@ function eqLoroObjNode(obj: LoroType, node: Node | Node[]): boolean {
  * there at all.
  */
 function groupLoroChildren(
-  children: LoroChildrenListType,
+  children: ChildList,
 ): ({ node: LoroType } | { texts: LoroText[] })[] {
   const out: ({ node: LoroType } | { texts: LoroText[] })[] = [];
   let texts: LoroText[] | null = null;
@@ -671,6 +877,10 @@ function groupLoroChildren(
 
 /** Whether several LoroTexts, read one after the other, equal a run of text. */
 function eqLoroTextsNodes(texts: LoroText[], nodes: Node[]): boolean {
+  if (nodes.length === 0) {
+    return texts.every((text) => text.length === 0);
+  }
+  const schema = nodes[0].type.schema;
   let offset = 0;
   const runs = nodes.map((node) => ({
     insert: node.text!,
@@ -683,7 +893,7 @@ function eqLoroTextsNodes(texts: LoroText[], nodes: Node[]): boolean {
     if (
       delta.map((d) => d.insert ?? "").join("") !==
         part.map((p) => p.insert).join("") ||
-      diffTextStyles(delta, part) != null
+      diffTextStyles(schema, delta, part) != null
     ) {
       return false;
     }
@@ -781,7 +991,7 @@ function computeChildEqualityFactor(
   factor: number;
   foundMappedChild: boolean;
 } {
-  const loroChildren = getLoroMapChildren(obj);
+  const loroChildren = shownChildren(getLoroMapChildren(obj), mapping);
   const loroChildLength = loroChildren.length;
 
   const nodeChildren = normalizeNodeContent(node);
@@ -807,7 +1017,7 @@ function computeChildEqualityFactor(
     } else if (
       leftLoro == null ||
       leftNode == null ||
-      !eqLoroObjNode(leftLoro, leftNode)
+      !eqLoroObjNode(leftLoro, leftNode, mapping)
     ) {
       break;
     }
@@ -827,7 +1037,7 @@ function computeChildEqualityFactor(
     } else if (
       rightLoro == null ||
       rightNode == null ||
-      !eqLoroObjNode(rightLoro, rightNode)
+      !eqLoroObjNode(rightLoro, rightNode, mapping)
     ) {
       break;
     }
@@ -839,15 +1049,16 @@ function computeChildEqualityFactor(
 }
 
 export function createLoroMap(
-  parentList: LoroChildrenListType,
+  parentList: ChildList | LoroList,
   pos: number | null,
   node: Node,
   mapping: LoroNodeMapping,
 ): LoroMap {
-  const index = pos ?? parentList.length;
-  const obj = parentList
+  const list = parentList as ChildList;
+  const index = pos ?? list.length;
+  const obj = list
     .insertContainer(index, new LoroMap())
-    .getAttached()! as LoroNode;
+    .getAttached()! as unknown as LoroNode;
   childrenSpliced(mapping, parentList, index, 0, [obj.id]);
 
   obj.set("nodeName", node.type.name);
@@ -997,7 +1208,7 @@ function updateInlineChildren(
   mapping: LoroNodeMapping,
   hint: LocalChangeHint | null,
 ): void {
-  const loroChildren = getLoroMapChildren(obj);
+  const loroChildren = shownChildren(getLoroMapChildren(obj), mapping);
 
   // Loro: the LoroTexts before each inline node, then those after the last.
   const oldGaps: LoroText[][] = [[]];
@@ -1038,7 +1249,7 @@ function updateInlineChildren(
       !(sep.child instanceof LoroMap) ||
       !(
         eqMappedNode(mapping.get(sep.child.id), child) ||
-        eqLoroObjNode(sep.child, child)
+        eqLoroObjNode(sep.child, child, mapping)
       )
     ) {
       return false;
@@ -1241,7 +1452,7 @@ export function updateLoroMapChildren(
     return;
   }
 
-  const loroChildren = getLoroMapChildren(obj);
+  const loroChildren = shownChildren(getLoroMapChildren(obj), mapping);
   const loroChildLength = loroChildren.length;
 
   const nodeChildren = normalizeNodeContent(node);
@@ -1289,7 +1500,7 @@ export function updateLoroMapChildren(
     if (
       known == null &&
       !eqMappedNode(mapping.get(loroChild.id), child) &&
-      !eqLoroObjNode(loroChild, child)
+      !eqLoroObjNode(loroChild, child, mapping)
     ) {
       return false;
     }
@@ -1646,12 +1857,13 @@ export function adoptEditorNodes(
     markFilled(node);
   }
 
-  const children = obj.get(CHILDREN_KEY);
+  const list = obj.get(CHILDREN_KEY);
+  if (!(list instanceof LoroList)) {
+    return;
+  }
+  const children = shownChildren(list, mapping);
   const nodeChildren = normalizeNodeContent(node);
-  if (
-    !(children instanceof LoroList) ||
-    children.length !== nodeChildren.length
-  ) {
+  if (children.length !== nodeChildren.length) {
     return;
   }
   const builtChildren = normalizeNodeContent(built);

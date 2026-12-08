@@ -17,6 +17,9 @@ import {
 
 import {
   CHILDREN_KEY,
+  childListIndex,
+  hasHiddenChildren,
+  isHiddenChild,
   type LoroDocType,
   type LoroNode,
   type LoroNodeMapping,
@@ -492,8 +495,10 @@ function cursorInChildren(
   bindTo: "before" | "after",
 ): Cursor | undefined {
   if (!nodeParent.inlineContent) {
-    // Between two blocks.
-    return children.getCursor(Math.min(pos.index(), children.length));
+    // Between two blocks. Those the editor does not show are not counted.
+    return children.getCursor(
+      Math.min(childListIndex(children, mapping, pos.index()), children.length),
+    );
   }
 
   // A block can hold more than one LoroText: text around an inline node, or
@@ -520,7 +525,7 @@ function cursorInChildren(
         return child.length > 0 ? child.getCursor(0, -1) : child.getCursor(0);
       }
       consumed += child.length;
-    } else if (isContainer(child)) {
+    } else if (isContainer(child) && !isHiddenChild(children, mapping, child)) {
       if (pos.parentOffset <= consumed) {
         // This happens when user selects an image or a horizontal rule
         return children.getCursor(i);
@@ -635,12 +640,16 @@ export function positionInContainer(
     // The cursor is in this list, or in the text or the node at `at`.
     const upTo = typeof at === "number" ? at : index;
     let offset = 0;
-    if (node.inlineContent || node.childCount !== list.length) {
+    if (
+      node.inlineContent ||
+      node.childCount !== list.length ||
+      hasHiddenChildren(list, mapping)
+    ) {
       for (let i = 0; i < Math.min(upTo, list.length); i++) {
         const item = list.get(i);
         if (item instanceof LoroText) {
           offset += item.length;
-        } else if (isContainer(item)) {
+        } else if (isContainer(item) && !isHiddenChild(list, mapping, item)) {
           offset += sizeOfMapped(mapping.get(item.id));
         }
       }

@@ -69,6 +69,15 @@ when loro-crdt passes over a redo step that would change nothing and does the
 next one, the place kept with that next step is not used: the redo goes by
 the caret as it is.
 
+Content that a person's schema cannot show (a block type, an inline node or
+a mark from another version of the app) is covered by the unit tests in
+`tests/collaboration.test.ts`, not here. It stays in the Loro document, and
+the editor that cannot show it edits around it. Two limits remain. A block
+that this editor adds right after the block before such content goes after
+that content, which stays with the block it followed. And this editor
+cannot take such a mark off text: what it types inside text under the mark
+takes the mark for the others, as it would with a mark it has.
+
 ## Other sources
 
 `LORO_PROSEMIRROR_SRC` runs the same tests on another copy of the library's
