@@ -1120,6 +1120,46 @@ test.describe("known limits: the caret after a redo of changes made at two place
   });
 });
 
+// When loro-crdt passes over a redo step that would change nothing, the redo
+// goes by the caret as it is. That is right only when the caret is where the
+// step that is done had it. The place kept with that step is handed over
+// after the redo has run, too late to be read in the document as it was.
+//
+// Each test states the outcome that is not wanted, and names the wanted one.
+test.describe("known limits: the caret after a redo that passes over a step the other made void", () => {
+  for (const [where, click] of [
+    ["with the caret left where the undo put it", null],
+    ["with the caret put elsewhere after the undo", "one| quick"],
+  ] as const) {
+    bothOrders(
+      `an Enter at the start of a paragraph, ${where}`,
+      async (open) => {
+        const room = await open(TWO());
+        const [a, b] = room.people;
+        await a.select("brown fo[x]", true);
+        await a.press("Backspace");
+        await a.wait(1300);
+        await a.caret("|second paragraph");
+        await a.press("Enter");
+        await a.press("Mod+z", 2);
+        await room.sync();
+        await b.select("brown fo[x]");
+        await b.press("Backspace");
+        await room.sync();
+        if (click) {
+          await a.caret(click);
+        }
+        await a.press("Mod+Shift+z");
+        // Wanted: "one quick brown fo", "", "|second paragraph", where the
+        // Enter left the caret, as after a redo that passes over nothing.
+        await room.agree("Mod+Shift+z, which passes over the deletion", {
+          A: ["one quick brown fo", "|", "second paragraph"],
+        });
+      },
+    );
+  }
+});
+
 // An undo takes back what my change did to the Loro document. A change that
 // made a block anew (Enter in the middle of a block, indent, outdent,
 // Backspace at the start of an item, a paragraph turned into a list item)
