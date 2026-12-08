@@ -802,7 +802,7 @@ function eqLoroObjNode(
     const normalizedContent = normalizeNodeContent(node);
     return (
       loroChildren.length === normalizedContent.length &&
-      eqAttrs(knownAttrs(getLoroMapAttributes(obj), node.type), node.attrs) &&
+      eqAttrs(storedAttrs(obj, node), node.attrs) &&
       normalizedContent.every((childNode, i) => {
         const loroChild = loroChildren[i];
         if (!("texts" in loroChild)) {
@@ -885,18 +885,14 @@ function eqLoroTextsNodes(texts: LoroText[], nodes: Node[]): boolean {
 }
 
 /**
- * The attributes of a Loro node that the schema has for `type`. Another
- * version of the app may have written more.
+ * The attributes of `node` as its Loro node stores them. Another version of
+ * the app may have written more, which this one does not see.
  */
-function knownAttrs(attrs: LoroMap, type: NodeType): Attrs {
-  const known: { [key: string]: unknown } = {};
-  for (const key of Object.keys(type.spec.attrs ?? {})) {
-    const value = attrs.get(key);
-    if (value !== undefined) {
-      known[key] = value;
-    }
-  }
-  return known;
+function storedAttrs(obj: LoroMap, node: Node): Attrs {
+  const attrs = getLoroMapAttributes(obj);
+  return Object.fromEntries(
+    Object.keys(node.attrs).map((key) => [key, attrs.get(key) ?? null]),
+  );
 }
 
 function eqAttrs(attrs1: Attrs, attrs2: Attrs) {
@@ -1095,18 +1091,22 @@ export function updateLoroMap(
       ? undefined
       : previous;
 
-  let renamedFrom: NodeType | null = null;
   if (!eqNodeName(obj, node)) {
     // The container stays, with its children, when the type of a block
     // changes, so that what someone else is typing in it at the same moment
-    // is kept. See `keepsContainerOnRename` for when this is done.
-    const name = obj.get(NODE_NAME_KEY);
-    renamedFrom =
-      typeof name === "string" ? node.type.schema.nodes[name] ?? null : null;
+    // is kept. See `keepsContainerOnRename` for when this is done. The
+    // attributes of the old type that the new one does not have go.
+    const attrs = getLoroMapAttributes(obj);
+    const from = storedNodeType(obj, node.type.schema);
+    for (const key of Object.keys(from?.spec.attrs ?? {})) {
+      if (!(key in node.attrs)) {
+        attrs.delete(key);
+      }
+    }
     obj.set(NODE_NAME_KEY, node.type.name);
   }
 
-  updateLoroMapAttributes(obj, node, mapping, renamedFrom);
+  updateLoroMapAttributes(obj, node, mapping);
   updateLoroMapChildren(obj, node, mapping, hint, known);
 }
 
@@ -1117,8 +1117,7 @@ export function updateLoroMap(
  * type as well.
  */
 function keepsContainerOnRename(obj: LoroMap, node: Node): boolean {
-  const name = obj.get(NODE_NAME_KEY);
-  const type = typeof name === "string" ? node.type.schema.nodes[name] : null;
+  const type = storedNodeType(obj, node.type.schema);
   return (
     type != null &&
     type.isTextblock &&
@@ -1126,6 +1125,12 @@ function keepsContainerOnRename(obj: LoroMap, node: Node): boolean {
     type.spec.content === node.type.spec.content &&
     type.spec.marks === node.type.spec.marks
   );
+}
+
+/** The type a Loro node has in `schema`, if `schema` has it. */
+function storedNodeType(obj: LoroMap, schema: Schema): NodeType | null {
+  const name = obj.get(NODE_NAME_KEY);
+  return typeof name === "string" ? schema.nodes[name] ?? null : null;
 }
 
 export function getLoroMapAttributes(
@@ -1137,15 +1142,12 @@ export function getLoroMapAttributes(
 /**
  * Writes the attributes of `node` to its Loro node. Only the attributes the
  * schema has for its type are written: another version of the app may have
- * more, kept in Loro, and this one does not see them. When the block was of
- * type `renamedFrom` before, the attributes of that type that the new one
- * does not have are removed.
+ * more, kept in Loro, and this one does not see them.
  */
 export function updateLoroMapAttributes(
   obj: LoroMap,
   node: Node,
   _mapping: LoroNodeMapping,
-  renamedFrom: NodeType | null = null,
 ): void {
   const attrs = getLoroMapAttributes(obj);
 
@@ -1155,12 +1157,6 @@ export function updateLoroMapAttributes(
         attrs.set(key, value);
       }
     } else {
-      attrs.delete(key);
-    }
-  }
-
-  for (const key of Object.keys(renamedFrom?.spec.attrs ?? {})) {
-    if (!(key in node.attrs)) {
       attrs.delete(key);
     }
   }

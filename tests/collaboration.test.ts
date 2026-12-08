@@ -1148,7 +1148,7 @@ describe("content this schema cannot show", () => {
         settle([a, b]);
         return [a, b];
       };
-      /** The text of the first block, without its attributes. */
+      /** The first block, without its attributes. */
       const runs = (replica: Replica) => {
         const { attrs: _, ...block } = replica.state.doc.child(0).toJSON();
         return block;
