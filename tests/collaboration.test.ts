@@ -11,7 +11,15 @@ import {
   TextSelection,
   type Transaction,
 } from "prosemirror-state";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from "vitest";
 
 import {
   connect,
@@ -875,6 +883,8 @@ const countLongReads = (a: Replica, b: Replica) => {
       }
       return toArray.call(this);
     });
+  // Also when the test fails before it restores the spy itself.
+  onTestFinished(() => spy.mockRestore());
   return {
     receive() {
       receiving = true;

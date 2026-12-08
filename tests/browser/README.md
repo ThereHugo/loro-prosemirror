@@ -76,7 +76,9 @@ the editor that cannot show it edits around it. Two limits remain. A block
 that this editor adds right after the block before such content goes after
 that content, which stays with the block it followed. And this editor
 cannot take such a mark off text: what it types inside text under the mark
-takes the mark for the others, as it would with a mark it has.
+takes the mark for the others, as it would with a mark it has. For that, the
+plugin sets the document's default text style (`configDefaultTextStyle`),
+which an app that wants another default for its own texts sets after it.
 
 ## Other sources
 
