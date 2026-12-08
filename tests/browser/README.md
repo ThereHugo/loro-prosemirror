@@ -55,11 +55,19 @@ each person did and saw, step by step.
 
 The groups named `known limits` state outcomes that are not wanted and that
 the library does not fix today. Each test names the outcome that is wanted.
-They all come from one cause: a block that is split, joined, indented,
+Most come from one cause: a block that is split, joined, indented,
 outdented or put into a list is deleted from the Loro document and written
 again, so what someone else does to the old block at the same moment has
 nowhere to go, and an undo of the change deletes the new block with what
 others have typed in it since.
+
+Two groups in `undo.spec.ts` are about the caret after a redo and have
+another cause. An undo keeps, with the redo step it makes, where the caret
+was before the change, and the redo goes by that place. A step that holds
+changes made at two places has one such place, that of its first change. And
+when loro-crdt passes over a redo step that would change nothing and does the
+next one, the place kept with that next step is not used: the redo goes by
+the caret as it is.
 
 ## Other sources
 
