@@ -85,6 +85,30 @@ export const LoroUndoPlugin = (props: LoroUndoPluginProps): Plugin => {
       },
     } as StateField<LoroUndoPluginState>,
 
+    props: {
+      handleDOMEvents: {
+        // The browser's own undo and redo (its Edit menu, its context menu,
+        // or a key no command took) would take back what it last did to the
+        // page's DOM, which the editor would then read as a new change and
+        // write to Loro. Loro's undo and redo take their place, in an
+        // editor that can be edited. prosemirror-history does the same.
+        beforeinput: (view, event) => {
+          const command =
+            event.inputType === "historyUndo"
+              ? undo
+              : event.inputType === "historyRedo"
+                ? redo
+                : null;
+          if (command == null || !view.editable) {
+            return false;
+          }
+          event.preventDefault();
+          command(view.state, view.dispatch);
+          return true;
+        },
+      },
+    },
+
     view: (view: EditorView) => {
       undoManager.setOnPush((isUndo, _counterRange) => {
         const origin = isUndo ? null : restored;

@@ -260,6 +260,27 @@ export class Person {
     );
   }
 
+  /**
+   * The browser's own undo or redo, as its Edit menu or context menu sends
+   * it: an input event, with no key. Whether the editor took it.
+   */
+  async browserHistory(kind: "undo" | "redo"): Promise<boolean> {
+    const taken = await this.page.evaluate(
+      (inputType) => {
+        const event = new InputEvent("beforeinput", {
+          inputType,
+          bubbles: true,
+          cancelable: true,
+        });
+        document.querySelector(".ProseMirror")?.dispatchEvent(event);
+        return event.defaultPrevented;
+      },
+      kind === "undo" ? "historyUndo" : "historyRedo",
+    );
+    this.story.say(`${this.name}  chooses ${kind} in the browser's menu`);
+    return taken;
+  }
+
   async wait(ms: number): Promise<void> {
     await this.page.waitForTimeout(ms);
     this.story.say(`${this.name}  waits ${ms} ms`);

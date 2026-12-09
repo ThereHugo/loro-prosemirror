@@ -37,6 +37,44 @@ test.describe("undo takes back only my own typing", () => {
     },
   );
 
+  bothOrders(
+    "from the browser's own undo and redo, as its Edit menu sends them",
+    async (open) => {
+      const room = await open(TWO());
+      const [a, b] = room.people;
+      await a.caret("quick| brown");
+      await b.caret("second| paragraph");
+      await a.type("AAA");
+      await room.sync();
+      await b.type("BBB");
+      await room.agree("both have typed", {
+        A: ["one quickAAA| brown fox", "secondBBB paragraph"],
+      });
+      expect(await a.browserHistory("undo"), "the editor takes the undo").toBe(
+        true,
+      );
+      await room.agree("A has chosen undo", {
+        A: ["one quick| brown fox", "secondBBB paragraph"],
+        B: ["one quick brown fox", "secondBBB| paragraph"],
+      });
+      // With nothing left for Loro to undo, the browser's undo still does
+      // nothing to the page.
+      expect(await a.browserHistory("undo"), "and when there is nothing").toBe(
+        true,
+      );
+      await room.agree("A has chosen undo with nothing left to undo", {
+        A: ["one quick| brown fox", "secondBBB paragraph"],
+      });
+      expect(await a.browserHistory("redo"), "the editor takes the redo").toBe(
+        true,
+      );
+      await room.agree("A has chosen undo again, then redo", {
+        A: ["one quickAAA| brown fox", "secondBBB paragraph"],
+        B: ["one quickAAA brown fox", "secondBBB| paragraph"],
+      });
+    },
+  );
+
   for (const [where, spot, typed, undone, more] of [
     [
       "before my text",
