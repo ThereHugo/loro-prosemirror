@@ -3,6 +3,7 @@ import { Fragment, type Node, Slice } from "prosemirror-model";
 import {
   type EditorState,
   Plugin,
+  Selection,
   type StateField,
   TextSelection,
   type Transaction,
@@ -31,6 +32,12 @@ import {
   type LoroSyncPluginProps,
   type LoroSyncPluginState,
 } from "./sync-plugin-key";
+import {
+  changedSpan,
+  endOfAddedBlocks,
+  endOfChange,
+  endOfTextChange,
+} from "./redo-caret";
 import { configLoroTextStyle } from "./text-style";
 import { loroUndoPluginKey } from "./undo-plugin-key";
 
@@ -268,21 +275,14 @@ function replaceChanged(
       // Only its text did: replace only that text. The caret of someone who
       // is typing in this block, the decorations and the composition in
       // progress then stay where they are.
-      const diffStart = was.content.findDiffStart(now.content);
-      const diffEnd = was.content.findDiffEnd(now.content);
-      if (diffStart == null || diffEnd == null) {
+      const span = changedSpan(was.content, now.content);
+      if (span == null) {
         return null;
       }
-      let { a: endWas, b: endNow } = diffEnd;
-      const overlap = diffStart - Math.min(endWas, endNow);
-      if (overlap > 0) {
-        endWas += overlap;
-        endNow += overlap;
-      }
       tr.replace(
-        from + 1 + diffStart,
-        from + 1 + endWas,
-        now.slice(diffStart, endNow),
+        from + 1 + span.start,
+        from + 1 + span.was,
+        now.slice(span.start, span.now),
       );
       return { from, oldTo: from + was.nodeSize, newTo: from + now.nodeSize };
     }
@@ -496,6 +496,31 @@ function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
       tr.setSelection(
         TextSelection.between(tr.doc.resolve(anchor), tr.doc.resolve(head)),
       );
+    }
+  }
+
+  if (event.by === "local") {
+    // An undo or a redo of this editor. After an undo the undo plugin puts
+    // the selection back where it was before the change. A redo has no such
+    // place to go back to: what it writes is new to the Loro document.
+    const redoing = loroUndoPluginKey.getState(editorState)?.redoing.current;
+    if (redoing) {
+      const doc = state.doc as LoroDocType;
+      let end = endOfTextChange(event, doc, mapping, root.id);
+      if (end == null) {
+        const added = endOfAddedBlocks(event, doc, mapping, root.id);
+        const endFor = (caret: number) =>
+          endOfChange(editorState.doc, tr.doc, caret, added);
+        // By where the caret was before the change, when the redo step
+        // told, and by the caret as it is now otherwise. The second is kept
+        // for the undo plugin: the undo manager may have redone another
+        // step than the one that told.
+        redoing.otherwise = endFor(editorState.selection.head);
+        end = redoing.caret == null ? redoing.otherwise : endFor(redoing.caret);
+      }
+      if (end != null && end >= 0 && end <= tr.doc.content.size) {
+        tr.setSelection(Selection.near(tr.doc.resolve(end), -1));
+      }
     }
   }
 
