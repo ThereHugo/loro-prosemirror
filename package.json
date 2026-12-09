@@ -39,7 +39,7 @@
   "author": "Loro Team",
   "license": "MIT",
   "dependencies": {
-    "lib0": "^0.2.42",
+    "lib0": "^0.2.44",
     "prosemirror-model": "^1.18.1",
     "prosemirror-state": "^1.4.1",
     "prosemirror-view": "^1.28.0"

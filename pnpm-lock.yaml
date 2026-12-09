@@ -9,7 +9,7 @@ importers:
   .:
     dependencies:
       lib0:
-        specifier: ^0.2.42
+        specifier: ^0.2.44
         version: 0.2.93
       prosemirror-model:
         specifier: ^1.18.1

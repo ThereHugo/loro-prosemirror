@@ -1,4 +1,4 @@
-import { simpleDiff } from "lib0/diff";
+import { simpleDiffStringWithCursor } from "lib0/diff";
 import { equalityDeep } from "lib0/function";
 import {
   type ContainerID,
@@ -86,12 +86,36 @@ export function updateLoroToPmState(
     map.set("nodeName", node.type.name);
   }
 
-  updateLoroMap(map, node, mapping);
+  updateLoroMap(map, node, mapping, localChangeHint(editorState, mapping, map));
   if (isInit) {
     doc.commit({ origin: "sys:init" });
   } else {
     doc.commit({ origin: "loroSyncPlugin" });
   }
+}
+
+/**
+ * Where the local user just made a change, for the text diff: the textblock
+ * that holds the caret and the offset in it at which the change starts.
+ */
+type LocalChangeHint = { parent: Node; offset: number };
+
+function localChangeHint(
+  editorState: EditorState,
+  mapping: LoroNodeMapping,
+  map: LoroNode,
+): LocalChangeHint | null {
+  const previous = mapping.get(map.id);
+  const { selection } = editorState;
+  if (!selection.empty || previous == null || Array.isArray(previous)) {
+    return null;
+  }
+  // After typing, the caret is behind what was typed.
+  const grown = editorState.doc.content.size - previous.content.size;
+  return {
+    parent: selection.$head.parent,
+    offset: selection.$head.parentOffset - Math.max(grown, 0),
+  };
 }
 
 export function createNodeFromLoroObj(
@@ -204,10 +228,23 @@ export function createLoroText(
   return obj;
 }
 
+/**
+ * The one replaced range that turns `before` into `after`.
+ *
+ * Several answers can exist: typing "a" inside "aaa" is an insert at any of
+ * four places. They give the same string but not the same operation, and under
+ * concurrent editing the operation decides where someone else's text ends up.
+ * `near` is the offset at which the local user made the change; the answer
+ * that starts there wins. Without it the leftmost answer is returned.
+ */
+const diffText = (before: string, after: string, near: number | null = null) =>
+  simpleDiffStringWithCursor(before, after, near ?? before.length);
+
 export function updateLoroText(
   obj: LoroText,
   nodes: Node[],
   mapping: LoroNodeMapping,
+  near: number | null = null,
 ) {
   mapping.set(obj.id, nodes);
 
@@ -215,9 +252,10 @@ export function updateLoroText(
     insert: p.text!,
     attributes: nodeMarksToAttributes(p.marks),
   }));
-  const { insert, remove, index } = simpleDiff(
+  const { insert, remove, index } = diffText(
     obj.toString(),
     content.map((c) => c.insert).join(""),
+    near,
   );
   if (remove > 0) {
     obj.delete(index, remove);
@@ -562,6 +600,7 @@ export function updateLoroMap(
   obj: LoroNode,
   node: Node,
   mapping: LoroNodeMapping,
+  hint: LocalChangeHint | null = null,
 ) {
   mapping.set(obj.id, node);
   WEAK_NODE_TO_LORO_CONTAINER_MAPPING.set(node, obj.id);
@@ -571,7 +610,7 @@ export function updateLoroMap(
   }
 
   updateLoroMapAttributes(obj, node, mapping);
-  updateLoroMapChildren(obj, node, mapping);
+  updateLoroMapChildren(obj, node, mapping, hint);
 }
 
 export function getLoroMapAttributes(
@@ -610,10 +649,17 @@ export function getLoroMapChildren(obj: LoroNode): LoroChildrenListType {
   return obj.getOrCreateContainer(CHILDREN_KEY, new LoroList());
 }
 
+function sizeOfChild(child: Node | Node[]): number {
+  return Array.isArray(child)
+    ? child.reduce((sum, text) => sum + text.nodeSize, 0)
+    : child.nodeSize;
+}
+
 export function updateLoroMapChildren(
   obj: LoroNode,
   node: Node,
   mapping: LoroNodeMapping,
+  hint: LocalChangeHint | null = null,
 ): void {
   const loroChildren = getLoroMapChildren(obj);
   const loroChildLength = loroChildren.length;
@@ -640,7 +686,7 @@ export function updateLoroMapChildren(
       ) {
         // We need to refresh all the mappings under this node
         if (!Array.isArray(leftNode)) {
-          updateLoroMap(leftLoro as LoroNode, leftNode as Node, mapping);
+          updateLoroMap(leftLoro as LoroNode, leftNode as Node, mapping, hint);
         }
       } else {
         break;
@@ -663,13 +709,30 @@ export function updateLoroMapChildren(
       ) {
         // We need to refresh all the mappings under this node
         if (!Array.isArray(rightNode)) {
-          updateLoroMap(rightLoro as LoroNode, rightNode as Node, mapping);
+          updateLoroMap(
+            rightLoro as LoroNode,
+            rightNode as Node,
+            mapping,
+            hint,
+          );
         }
       } else {
         break;
       }
     }
   }
+
+  // Where the local change starts, as an offset in the text at `index`.
+  const nearIn = (index: number): number | null => {
+    if (hint == null || hint.parent !== node) {
+      return null;
+    }
+    let offset = 0;
+    for (let i = 0; i < index; i++) {
+      offset += sizeOfChild(nodeChildren[i]);
+    }
+    return hint.offset - offset;
+  };
 
   // try to compare and update
   while (
@@ -683,7 +746,7 @@ export function updateLoroMapChildren(
 
     if (leftLoro instanceof LoroText && Array.isArray(leftNode)) {
       if (!eqLoroTextNodes(leftLoro, leftNode)) {
-        updateLoroText(leftLoro, leftNode, mapping);
+        updateLoroText(leftLoro, leftNode, mapping, nearIn(left));
       }
       left += 1;
     } else {
@@ -720,10 +783,10 @@ export function updateLoroMapChildren(
       }
 
       if (updateLeft) {
-        updateLoroMap(leftLoro as LoroNode, leftNode as Node, mapping);
+        updateLoroMap(leftLoro as LoroNode, leftNode as Node, mapping, hint);
         left += 1;
       } else if (updateRight) {
-        updateLoroMap(rightLoro as LoroNode, rightNode as Node, mapping);
+        updateLoroMap(rightLoro as LoroNode, rightNode as Node, mapping, hint);
         right += 1;
       } else {
         // recreate the element at left
