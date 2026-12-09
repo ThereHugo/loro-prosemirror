@@ -228,47 +228,37 @@ function createDecorations(
       continue;
     }
 
-    const [focus, focusCursorUpdate] = cursorToAbsolutePosition(
+    // A cursor can be ahead of the document: bound to text, or to a block,
+    // that has not arrived here yet. It is drawn once it can be found, and
+    // nowhere until then. A cursor bound to a character that was deleted is
+    // drawn where that character was. Its owner sends a new one when their
+    // editor learns of the deletion: nothing is written to the store here,
+    // where the local state is this editor's own cursor.
+    const focus = locateCursor(
       cursor.focus,
       doc as LoroDocType,
       loroState.mapping,
       loroState.containerId,
-    );
+    )?.pos;
+    if (focus == null) {
+      continue;
+    }
     d.push(Decoration.widget(focus, createCursor(peer as PeerID)));
     if (!cursorEq(cursor.anchor, cursor.focus)) {
-      const [anchor, anchorCursorUpdate] = cursorToAbsolutePosition(
+      const anchor = locateCursor(
         cursor.anchor,
         doc as LoroDocType,
         loroState.mapping,
         loroState.containerId,
-      );
-      d.push(
-        Decoration.inline(
-          Math.min(anchor, focus),
-          Math.max(anchor, focus),
-          createSelection(peer as PeerID),
-        ),
-      );
-      if (focusCursorUpdate || anchorCursorUpdate) {
-        const existingLocalState = store.getLocal();
-        store.setLocal({
-          ...(existingLocalState?.user && {
-            user: existingLocalState.user,
-          }),
-          anchor: anchorCursorUpdate || cursor.anchor,
-          focus: focusCursorUpdate || cursor.focus,
-        });
-      }
-    } else {
-      if (focusCursorUpdate) {
-        const existingLocalState = store.getLocal();
-        store.setLocal({
-          ...(existingLocalState?.user && {
-            user: existingLocalState.user,
-          }),
-          focus: focusCursorUpdate,
-          anchor: focusCursorUpdate,
-        });
+      )?.pos;
+      if (anchor != null) {
+        d.push(
+          Decoration.inline(
+            Math.min(anchor, focus),
+            Math.max(anchor, focus),
+            createSelection(peer as PeerID),
+          ),
+        );
       }
     }
   }
@@ -539,15 +529,14 @@ function cursorInChildren(
 /**
  * Where a cursor is in the ProseMirror document that `mapping` describes.
  * `exact` is false when what the cursor was bound to is gone (its character
- * or its whole block was deleted): the position is then Loro's best guess,
- * and `update` is the cursor to use from now on.
+ * or its whole block was deleted): the position is then Loro's best guess.
  */
 export function locateCursor(
   cursor: Cursor,
   doc: LoroDocType,
   mapping: LoroNodeMapping,
   rootId?: ContainerID,
-): { pos: number; exact: boolean; update?: Cursor } | null {
+): { pos: number; exact: boolean } | null {
   let found: ReturnType<LoroDocType["getCursorPos"]>;
   try {
     found = doc.getCursorPos(cursor);
@@ -578,7 +567,7 @@ export function locateCursor(
   if (pos == null) {
     return null;
   }
-  return { pos, exact: found.update === undefined, update: found.update };
+  return { pos, exact: found.update === undefined };
 }
 
 /** Where a stable caret is in the document that `mapping` describes. */
@@ -668,16 +657,6 @@ function positionInContainer(
     start += offset + 1;
   }
   return node != null ? start : null;
-}
-
-export function cursorToAbsolutePosition(
-  cursor: Cursor,
-  doc: LoroDocType,
-  mapping: LoroNodeMapping,
-  rootId?: ContainerID,
-): [number, Cursor | undefined] {
-  const found = locateCursor(cursor, doc, mapping, rootId);
-  return found ? [found.pos, found.update] : [1, undefined];
 }
 
 export function cursorEq(a?: Cursor | null, b?: Cursor | null) {

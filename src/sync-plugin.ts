@@ -11,7 +11,7 @@ import type { EditorView } from "prosemirror-view";
 
 import {
   convertPmSelectionToStableCarets,
-  cursorToAbsolutePosition,
+  locateCursor,
   locateStableCaret,
   type StableCaret,
 } from "./cursor/common";
@@ -524,23 +524,20 @@ export function syncCursorsToPmSelection(
   }
 
   const { doc, mapping } = state;
-  const anchorPos = cursorToAbsolutePosition(
+  const anchorPos = locateCursor(
     anchor,
     doc as LoroDocType,
     mapping,
     state.containerId,
-  )[0];
-  const focusPos =
-    focus &&
-    cursorToAbsolutePosition(
-      focus,
-      doc as LoroDocType,
-      mapping,
-      state.containerId,
-    )[0];
+  )?.pos;
   if (anchorPos == null) {
+    // What the cursor was bound to is gone, with the block it was in. The
+    // selection stays where the change that removed it has put it.
     return;
   }
+  const focusPos =
+    focus &&
+    locateCursor(focus, doc as LoroDocType, mapping, state.containerId)?.pos;
 
   // If the cursors are synced faster than the document, then the cursors might
   // be out of bounds. Thus, we need to check if the cursors are out of bounds.
