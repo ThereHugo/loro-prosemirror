@@ -1487,6 +1487,55 @@ export function clearChangedNodes(
 }
 
 /**
+ * Call with the node the editor holds for `obj` once a change that came from
+ * Loro is in the editor. The editor's nodes are the ones the mapping has,
+ * except where the change was applied as a smaller replacement: there the
+ * editor made copies of its own. The mapping takes the editor's copies, so
+ * that an untouched node is known by its identity on the next local change.
+ */
+export function adoptEditorNodes(
+  obj: LoroNode,
+  node: Node,
+  mapping: LoroNodeMapping,
+): void {
+  const built = mapping.get(obj.id);
+  if (
+    built == null ||
+    built === node ||
+    Array.isArray(built) ||
+    !built.eq(node)
+  ) {
+    // Already the editor's node, or not the node that was built from Loro.
+    return;
+  }
+  mapping.set(obj.id, node);
+  WEAK_NODE_TO_LORO_CONTAINER_MAPPING.set(node, obj.id);
+
+  const children = obj.get(CHILDREN_KEY);
+  const nodeChildren = normalizeNodeContent(node);
+  if (
+    !(children instanceof LoroList) ||
+    children.length !== nodeChildren.length
+  ) {
+    return;
+  }
+  const builtChildren = normalizeNodeContent(built);
+  nodeChildren.forEach((child, i) => {
+    if (child === builtChildren[i]) {
+      return;
+    }
+    const loroChild = children.get(i);
+    if (Array.isArray(child)) {
+      if (loroChild instanceof LoroText) {
+        mapping.set(loroChild.id, child);
+      }
+    } else if (loroChild instanceof LoroMap) {
+      adoptEditorNodes(loroChild as LoroNode, child, mapping);
+    }
+  });
+}
+
+/**
  * Set a text selection between the given anchor and head positions. This
  * function will ignore out-of-bounds positions, and find a valid selection near
  * the given positions.

@@ -16,6 +16,7 @@ import {
   type StableCaret,
 } from "./cursor/common";
 import {
+  adoptEditorNodes,
   clearChangedNodes,
   createNodeFromLoroObj,
   type LoroDocType,
@@ -97,6 +98,11 @@ export const LoroSyncPlugin = (props: LoroSyncPluginProps): Plugin => {
             });
             break;
           case "non-local-updates":
+            // The editor now shows what the Loro document holds. The mapping
+            // was filled with nodes built from Loro; the editor made its own
+            // around what changed. Nothing is written back while undoing, so
+            // the mapping is brought to the editor's nodes here.
+            adoptEditorNodes(rootOf(state), newEditorState.doc, state.mapping);
             rememberSelection(state, newEditorState);
             break;
           default:
@@ -203,11 +209,100 @@ function init(view: EditorView) {
       state: { mapping, docSubscription, snapshot: null },
     });
     view.dispatch(tr);
+    const synced = loroSyncPluginKey.getState(view.state);
+    if (synced) {
+      adoptEditorNodes(innerDoc, view.state.doc, synced.mapping);
+    }
   }
 }
 
 /** The children a change touched: [from, oldTo) before it, [from, newTo) after. */
 type ChangedRange = { from: number; oldTo: number; newTo: number };
+
+/**
+ * Adds to `tr` the smallest replacement that turns the content of `old` into
+ * the content of `next`, where `start` is the position at which that content
+ * starts. Nodes that did not change are the same objects on both sides,
+ * because `next` was built with the mapping. Returns the range of children
+ * that changed, at the depth where the change is.
+ */
+function replaceChanged(
+  tr: Transaction,
+  old: Node,
+  next: Node,
+  start: number,
+): ChangedRange | null {
+  let first = 0;
+  let from = start;
+  while (
+    first < old.childCount &&
+    first < next.childCount &&
+    old.child(first) === next.child(first)
+  ) {
+    from += old.child(first).nodeSize;
+    first++;
+  }
+  let oldEnd = old.childCount;
+  let newEnd = next.childCount;
+  let tail = 0;
+  while (
+    oldEnd > first &&
+    newEnd > first &&
+    old.child(oldEnd - 1) === next.child(newEnd - 1)
+  ) {
+    tail += old.child(oldEnd - 1).nodeSize;
+    oldEnd--;
+    newEnd--;
+  }
+  if (first === oldEnd && first === newEnd) {
+    return null;
+  }
+
+  if (oldEnd - first === 1 && newEnd - first === 1) {
+    // One child changed.
+    const was = old.child(first);
+    const now = next.child(first);
+    if (was.isTextblock && was.sameMarkup(now)) {
+      // Only its text did: replace only that text. The caret of someone who
+      // is typing in this block, the decorations and the composition in
+      // progress then stay where they are.
+      const diffStart = was.content.findDiffStart(now.content);
+      const diffEnd = was.content.findDiffEnd(now.content);
+      if (diffStart == null || diffEnd == null) {
+        return null;
+      }
+      let { a: endWas, b: endNow } = diffEnd;
+      const overlap = diffStart - Math.min(endWas, endNow);
+      if (overlap > 0) {
+        endWas += overlap;
+        endNow += overlap;
+      }
+      tr.replace(
+        from + 1 + diffStart,
+        from + 1 + endWas,
+        now.slice(diffStart, endNow),
+      );
+      return { from, oldTo: from + was.nodeSize, newTo: from + now.nodeSize };
+    }
+    if (
+      !was.isLeaf &&
+      !was.inlineContent &&
+      !now.inlineContent &&
+      was.sameMarkup(now)
+    ) {
+      // A node that holds blocks, such as a list: only what changed in it.
+      return replaceChanged(tr, was, now, from + 1);
+    }
+  }
+
+  const changed: Node[] = [];
+  for (let i = first; i < newEnd; i++) {
+    changed.push(next.child(i));
+  }
+  const oldTo = start + old.content.size - tail;
+  tr.replaceWith(from, oldTo, Fragment.from(changed));
+  return { from, oldTo, newTo: start + next.content.size - tail };
+}
 
 /**
  * Where a position inside changed blocks is afterwards, when Loro cannot say.
@@ -337,16 +432,25 @@ function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
   const node = createNodeFromLoroObj(view.state.schema, root, mapping);
 
   const editorState = view.state;
-  const tr = editorState.tr.replaceWith(
-    0,
-    editorState.doc.content.size,
-    node.content,
-  );
-  const range: ChangedRange = {
-    from: 0,
-    oldTo: editorState.doc.content.size,
-    newTo: tr.doc.content.size,
-  };
+  let tr = editorState.tr;
+  let range = replaceChanged(tr, editorState.doc, node, 0);
+  if (!tr.doc.eq(node)) {
+    // It could not be said as a small replacement: replace everything.
+    tr = editorState.tr.replaceWith(
+      0,
+      editorState.doc.content.size,
+      node.content,
+    );
+    range = {
+      from: 0,
+      oldTo: editorState.doc.content.size,
+      newTo: tr.doc.content.size,
+    };
+  }
+  if (!tr.docChanged) {
+    adoptEditorNodes(root, editorState.doc, mapping);
+    return;
+  }
 
   // Put the selection where its text went, in the same transaction. The
   // carets were taken before this change reached the Loro document. Taken
@@ -367,7 +471,9 @@ function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
       }
       // What the caret was bound to is gone. If the blocks around it were
       // only cut differently, it keeps its place in their text.
-      const guess = sameTextPlace(editorState.doc, tr.doc, range, was);
+      const guess = range
+        ? sameTextPlace(editorState.doc, tr.doc, range, was)
+        : null;
       return guess ?? found?.pos ?? null;
     };
     const anchor = place(remembered.anchor, selection.anchor);

@@ -22,6 +22,7 @@ import {
   settle,
   team,
 } from "./replica";
+import { loroSyncPluginKey } from "../src";
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -386,6 +387,25 @@ describe("while someone else changes the block", () => {
     },
   );
 
+  // After a remote change the editor's copy of the changed block is not the
+  // object that was built from Loro. If the block is then taken for a changed
+  // one, the next Enter above it writes the neighbour's text into its
+  // container.
+  it("keeps a block in its container when its owner presses Enter above it after receiving typing in it", () => {
+    const [a, b] = pair();
+    a.fill(p("Before."), p("Mine: "));
+    settle([a, b]);
+    b.caretAt(9 + 1 + 6);
+    b.type("abc");
+    a.receive(b, 99);
+    a.caretAt(1);
+    a.dispatch(a.state.tr.split(1));
+    b.type("def");
+    settle([a, b]);
+    expect(a.text).toBe("\nBefore.\nMine: abcdef");
+    expect(b.text).toBe("\nBefore.\nMine: abcdef");
+  });
+
   it("keeps what one types in a block while the other presses Enter at its start", () => {
     const [a, b] = pair();
     a.fill(p("hello"));
@@ -484,6 +504,27 @@ describe("while someone else changes the block", () => {
     expect(a.state.doc.textBetween(from, to, "\n")).toBe("e \ntwo t");
   });
 
+  it("keeps the caret in its text when someone types before it inside a list", () => {
+    const item = (text: string) => schema.node("listItem", null, [p(text)]);
+    const [a, b] = pair();
+    a.fill(
+      p("intro"),
+      schema.node("bulletList", null, [item("one"), item("two")]),
+    );
+    settle([a, b]);
+    // intro(7) + list open(1) + item one (1 + 5 + 1) + item open + p open
+    const start = 7 + 1 + 7 + 2;
+    a.caretAt(start + 3); // two|
+    b.caretAt(start);
+    b.type("number ");
+    a.receive(b, 99);
+    a.type("!");
+    settle([a, b]);
+    expect(b.text).toBe("intro\none\nnumber two!");
+    // Only the text changed in the editor: the list was not replaced.
+    a.check("after typing in a list");
+  });
+
   it("keeps the caret after an inline node when someone types before the node", () => {
     const [a, b] = pair();
     a.fill(
@@ -503,6 +544,29 @@ describe("while someone else changes the block", () => {
     expect(b.state.doc.firstChild?.textBetween(0, 14, "", "@")).toBe(
       ">> hi @ th!ere",
     );
+  });
+
+  // Nothing is written to Loro while an undo is applied, and the nodes the
+  // editor then holds were once unknown to the binding: it lost the caret,
+  // and said so on the console at every undo.
+  it("still follows the caret after an undo, and reports no error", () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const [a, b] = pair();
+    a.type("one two");
+    settle([a, b]);
+    a.caretAt(1 + 7);
+    a.type(" three");
+    expect(a.undo()).toBe(true);
+    settle([a, b]);
+    expect(a.text).toBe("one two");
+    const remembered = loroSyncPluginKey.getState(a.state)?.localSelection;
+    expect(remembered?.anchor.cursor).toBeDefined();
+    b.caretAt(1);
+    b.type("zero ");
+    a.receive(b, 99);
+    expect(a.state.selection.head).toBe(1 + 12);
+    expect(errors).not.toHaveBeenCalled();
+    errors.mockRestore();
   });
 });
 
