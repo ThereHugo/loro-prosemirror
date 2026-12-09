@@ -239,25 +239,31 @@ export function createNodeFromLoroObj(
       }
     }
   } else if (obj instanceof LoroText) {
-    retval = [];
+    const nodes: Node[] = [];
     for (const delta of obj.toDelta()) {
-      if (delta.insert == null) {
+      if (!delta.insert) {
         continue;
       }
-
-      try {
-        const marks = [];
-        for (const [markName, mark] of Object.entries(delta.attributes ?? {})) {
-          const markAttrs = valueToAttrs(mark);
-          marks.push(schema.mark(markName, markAttrs ?? undefined));
-        }
-        retval.push(schema.text(delta.insert, marks));
-      } catch (e) {
-        // An error occurred while creating the node.
-        // This is probably a result of a concurrent action.
-        console.error(e);
+      // The text is shown whatever its marks. A mark this schema does not
+      // have is not, and is kept in Loro: see `attributesPatch`.
+      const node = schema.text(
+        delta.insert,
+        Object.entries(delta.attributes ?? {}).flatMap(
+          ([name, value]) => markFromStyle(schema, name, value) ?? [],
+        ),
+      );
+      // Runs that differ only by marks that are not shown are one run here.
+      const last = nodes[nodes.length - 1];
+      if (last != null && Mark.sameSet(last.marks, node.marks)) {
+        nodes[nodes.length - 1] = schema.text(
+          last.text! + node.text!,
+          node.marks,
+        );
+      } else {
+        nodes.push(node);
       }
     }
+    retval = nodes;
   } else {
     /* v8 ignore next */
     throw new Error("Invalid LoroType");
@@ -398,7 +404,10 @@ export function updateLoroText(
   // change would emit style ops on every keystroke. After the text diff above,
   // inserts already inherit the styles configured by `configLoroTextStyle`, so
   // typing, deleting, and plain pastes need no style ops at all.
-  const styles = diffTextStyles(obj.toDelta(), content);
+  const styles =
+    nodes.length > 0
+      ? diffTextStyles(nodes[0].type.schema, obj.toDelta(), content)
+      : null;
   if (styles != null) {
     obj.applyDelta(styles);
   }
@@ -441,7 +450,7 @@ function updateLoroTexts(
   near: number | null = null,
 ) {
   if (texts.length === 1) {
-    if (!eqLoroTextNodes(texts[0], nodes)) {
+    if (!eqLoroTextsNodes(texts, nodes)) {
       updateLoroText(texts[0], nodes, mapping, near);
     } else {
       mapping.set(texts[0].id, nodes);
@@ -483,6 +492,7 @@ function updateLoroTexts(
   for (const text of texts) {
     const length = text.length;
     const styles = diffTextStyles(
+      nodes[0].type.schema,
       text.toDelta(),
       sliceTextRuns(content, offset, offset + length),
     );
@@ -511,6 +521,7 @@ function clearLoroTexts(texts: LoroText[], mapping: LoroNodeMapping) {
  * already be equal. Returns null when the styles already agree everywhere.
  */
 function diffTextStyles(
+  schema: Schema,
   current: Delta<string>[],
   content: TextRun[],
 ): Delta<string>[] | null {
@@ -533,6 +544,7 @@ function diffTextStyles(
     );
     if (length > 0) {
       const patch = attributesPatch(
+        schema,
         currentRun.attributes ?? {},
         contentRun.attributes,
       );
@@ -566,6 +578,7 @@ function diffTextStyles(
  * if they are already equal.
  */
 function attributesPatch(
+  schema: Schema,
   current: { [key: string]: Value | Attrs },
   wanted: { [key: string]: Attrs },
 ): { [key: string]: Attrs | null } | null {
@@ -576,8 +589,10 @@ function attributesPatch(
       patch[key] = attrs;
     }
   }
+  // A style this schema cannot show is left as it is: nobody who cannot see
+  // it removes it.
   for (const key of Object.keys(current)) {
-    if (!(key in wanted) && current[key] != null) {
+    if (!(key in wanted) && markFromStyle(schema, key, current[key]) != null) {
       patch = patch ?? {};
       patch[key] = null;
     }
@@ -595,6 +610,27 @@ function nodeMarksToAttributes(marks: readonly Mark[]): {
   return pattrs;
 }
 
+/**
+ * The mark a style of a LoroText stands for, or null when this schema cannot
+ * show it: it has no mark of that name, because another version of the app
+ * wrote it, or the value does not make a mark of it.
+ */
+function markFromStyle(
+  schema: Schema,
+  name: string,
+  value: Value | Attrs | null | undefined,
+): Mark | null {
+  const type = schema.marks[name];
+  if (type == null || value == null) {
+    return null;
+  }
+  try {
+    return type.create(valueToAttrs(value));
+  } catch {
+    return null;
+  }
+}
+
 function valueToAttrs(value: Value | Attrs | null | undefined): Attrs | null {
   if (
     value != null &&
@@ -605,22 +641,6 @@ function valueToAttrs(value: Value | Attrs | null | undefined): Attrs | null {
     return value as Attrs;
   }
   return null;
-}
-
-function eqLoroTextNodes(obj: LoroText, nodes: Node[]) {
-  const delta = obj.toDelta();
-  return (
-    delta.length === nodes.length &&
-    delta.every(
-      (delta, i) =>
-        delta.insert === nodes[i].text &&
-        Object.keys(delta.attributes || {}).length === nodes[i].marks.length &&
-        nodes[i].marks.every((mark) => {
-          const attrs = valueToAttrs((delta.attributes || {})[mark.type.name]);
-          return attrs != null && eqAttrs(attrs, mark.attrs);
-        }),
-    )
-  );
 }
 
 // TODO: extract code about equality into a single file
@@ -645,16 +665,16 @@ function eqLoroObjNode(obj: LoroType, node: Node | Node[]): boolean {
         }
         return (
           Array.isArray(childNode) &&
-          (loroChild.texts.length === 1
-            ? eqLoroTextNodes(loroChild.texts[0], childNode)
-            : eqLoroTextsNodes(loroChild.texts, childNode))
+          eqLoroTextsNodes(loroChild.texts, childNode)
         );
       })
     );
   }
 
   return (
-    obj instanceof LoroText && Array.isArray(node) && eqLoroTextNodes(obj, node)
+    obj instanceof LoroText &&
+    Array.isArray(node) &&
+    eqLoroTextsNodes([obj], node)
   );
 }
 
@@ -686,27 +706,37 @@ function groupLoroChildren(
   return out;
 }
 
-/** Whether several LoroTexts, read one after the other, equal a run of text. */
+/**
+ * Whether LoroTexts, read one after the other, equal a run of text, in the
+ * marks this schema can show.
+ */
 function eqLoroTextsNodes(texts: LoroText[], nodes: Node[]): boolean {
+  const total = texts.reduce((sum, text) => sum + text.length, 0);
+  if (total !== sizeOfChild(nodes)) {
+    return false;
+  }
+  if (nodes.length === 0) {
+    return true;
+  }
+  const schema = nodes[0].type.schema;
   let offset = 0;
   const runs = nodes.map((node) => ({
     insert: node.text!,
     attributes: nodeMarksToAttributes(node.marks),
   }));
-  const length = runs.reduce((sum, run) => sum + run.insert.length, 0);
   for (const text of texts) {
     const part = sliceTextRuns(runs, offset, offset + text.length);
     const delta = text.toDelta();
     if (
       delta.map((d) => d.insert ?? "").join("") !==
         part.map((p) => p.insert).join("") ||
-      diffTextStyles(delta, part) != null
+      diffTextStyles(schema, delta, part) != null
     ) {
       return false;
     }
     offset += text.length;
   }
-  return offset === length;
+  return true;
 }
 
 function eqAttrs(attrs1: Attrs, attrs2: Attrs) {

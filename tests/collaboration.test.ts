@@ -15,6 +15,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   connect,
   item,
+  newer,
   p,
   pair,
   random,
@@ -1057,8 +1058,8 @@ describe("content that the schema refuses", () => {
     settle([a, b]);
     expect(blocksInLoro(a)).toEqual([]);
     const page = a.doc.export({ mode: "snapshot" });
-    const c = new Replica("c", 21n, page);
-    const d = new Replica("d", 22n, page);
+    const c = new Replica("c", 21n, { from: page });
+    const d = new Replica("d", 22n, { from: page });
     connect([a, c, d]);
     for (const replica of [c, d]) {
       expect(replica.state.doc.toJSON()).toEqual({
@@ -1089,7 +1090,9 @@ describe("content that the schema refuses", () => {
     const itemsInLoro = (replica: Replica) =>
       (blocksInLoro(replica)[1] as { children: unknown[] }).children.length;
     expect(itemsInLoro(a)).toBe(0);
-    const c = new Replica("c", 21n, a.doc.export({ mode: "snapshot" }));
+    const c = new Replica("c", 21n, {
+      from: a.doc.export({ mode: "snapshot" }),
+    });
     expect(c.state.doc.child(1).toJSON()).toEqual({
       type: "bulletList",
       content: [{ type: "listItem", content: [{ type: "paragraph" }] }],
@@ -1097,6 +1100,128 @@ describe("content that the schema refuses", () => {
     expect(itemsInLoro(c)).toBe(0);
     expect(c.undo()).toBe(false);
   });
+});
+
+// Devices on different versions of the app edit the same document: one has a
+// block type, an inline node or a mark that the schema of another lacks.
+// Whoever cannot show some content leaves it in Loro for everyone, and edits
+// around it as if it were not there.
+describe("content this schema cannot show", () => {
+  const orders: [string, bigint, bigint][] = [
+    ["the older version has the lower peer id", 11n, 12n],
+    ["the newer version has the lower peer id", 12n, 11n],
+  ];
+  /** a runs the schema of these tests, b a newer one. */
+  const versions = (ia: bigint, ib: bigint) =>
+    pair(ia, ib, { b: { schema: newer } });
+  const agree = (a: Replica, b: Replica, where: string) => {
+    settle([a, b]);
+    a.check(where);
+    b.check(where);
+    expect(a.doc.getMap("doc").toJSON(), where).toEqual(
+      b.doc.getMap("doc").toJSON(),
+    );
+  };
+  const quiet = () => vi.spyOn(console, "error").mockImplementation(() => {});
+  /** Select all the text one sees, and delete it. */
+
+  for (const [order, ia, ib] of orders) {
+    describe(`a mark (${order})`, () => {
+      const underlined = (): [Replica, Replica] => {
+        const [a, b] = versions(ia, ib);
+        a.fill(p("one two"));
+        settle([a, b]);
+        b.dispatch(
+          b.state.tr.addMark(1 + 4, 1 + 7, newer.marks.underline.create()),
+        );
+        settle([a, b]);
+        return [a, b];
+      };
+      const runs = (replica: Replica) => replica.state.doc.child(0).toJSON();
+
+      it("shows the text under a mark it does not have, and keeps both when it types in the block", () => {
+        const errors = quiet();
+        const [a, b] = underlined();
+        expect(a.text).toBe("one two");
+        a.caretAt(1);
+        a.type("X");
+        agree(a, b, "after a typed");
+        expect(a.text).toBe("Xone two");
+        expect(runs(b)).toEqual({
+          type: "paragraph",
+          content: [
+            { type: "text", text: "Xone " },
+            { type: "text", text: "two", marks: [{ type: "underline" }] },
+          ],
+        });
+        expect(errors).not.toHaveBeenCalled();
+        errors.mockRestore();
+      });
+
+      it("leaves a mark it does not have when it makes the text bold, then plain again", () => {
+        const [a, b] = underlined();
+        a.dispatch(a.state.tr.addMark(1, 1 + 7, schema.marks.bold.create()));
+        agree(a, b, "after bold");
+        expect(runs(b)).toEqual({
+          type: "paragraph",
+          content: [
+            { type: "text", text: "one ", marks: [{ type: "bold" }] },
+            {
+              type: "text",
+              text: "two",
+              marks: [{ type: "bold" }, { type: "underline" }],
+            },
+          ],
+        });
+        a.dispatch(a.state.tr.removeMark(1, 1 + 7, schema.marks.bold));
+        agree(a, b, "after plain");
+        expect(runs(b)).toEqual({
+          type: "paragraph",
+          content: [
+            { type: "text", text: "one " },
+            { type: "text", text: "two", marks: [{ type: "underline" }] },
+          ],
+        });
+      });
+
+      it("brings back text under a mark it does not have, with the mark, when it undoes deleting it", () => {
+        const errors = quiet();
+        const [a, b] = underlined();
+        a.dispatch(a.state.tr.delete(1 + 3, 1 + 7));
+        agree(a, b, "after a deleted");
+        expect(b.text).toBe("one");
+        expect(a.undo()).toBe(true);
+        agree(a, b, "after a undid");
+        expect(a.text).toBe("one two");
+        expect(runs(b)).toEqual({
+          type: "paragraph",
+          content: [
+            { type: "text", text: "one " },
+            { type: "text", text: "two", marks: [{ type: "underline" }] },
+          ],
+        });
+        expect(errors).not.toHaveBeenCalled();
+        errors.mockRestore();
+      });
+
+      it("gives what it types inside text under a mark it does not have that mark, for the others", () => {
+        const [a, b] = underlined();
+        a.caretAt(1 + 6); // tw|o
+        a.type("X");
+        agree(a, b, "after a typed");
+        expect(a.text).toBe("one twXo");
+        expect(runs(b)).toEqual({
+          type: "paragraph",
+          content: [
+            { type: "text", text: "one " },
+            { type: "text", text: "twXo", marks: [{ type: "underline" }] },
+          ],
+        });
+        // The caret of a stays after what it typed.
+        expect(a.state.selection.head).toBe(1 + 7);
+      });
+    });
+  }
 });
 
 describe("undo", () => {
