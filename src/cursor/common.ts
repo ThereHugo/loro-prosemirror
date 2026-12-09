@@ -21,6 +21,7 @@ import {
   type LoroNodeMapping,
   ROOT_DOC_KEY,
   WEAK_NODE_TO_LORO_CONTAINER_MAPPING,
+  isFillerNode,
 } from "../lib";
 import {
   loroSyncPluginKey,
@@ -345,7 +346,12 @@ function absolutePositionToCursor(
   // their character: bound to the character before the caret, a cursor would
   // be carried into what someone else inserts right before that character.
   const caret = stableCaretAt(pmRootNode, anchor, doc, mapping, "after");
-  if (caret.cursor == null && caret.block == null && anchor > 1) {
+  if (
+    caret.cursor == null &&
+    caret.block == null &&
+    anchor > 1 &&
+    !isFillerNode(pmRootNode.resolve(anchor).parent)
+  ) {
     console.error("Cannot find the loroNode");
   }
   return caret.cursor;

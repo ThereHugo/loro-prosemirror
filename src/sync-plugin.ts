@@ -429,7 +429,16 @@ function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
   const mapping = state.mapping;
   const root = rootOf(state);
   clearChangedNodes(state.doc as LoroDocType, event, mapping);
-  const node = createNodeFromLoroObj(view.state.schema, root, mapping);
+  const node = createNodeFromLoroObj(
+    view.state.schema,
+    root,
+    mapping,
+  ) as Node | null;
+  if (node == null) {
+    // What Loro holds cannot be shown with this schema. Leave the editor as
+    // it is: replacing its content with nothing would then be written back.
+    return;
+  }
 
   const editorState = view.state;
   let tr = editorState.tr;

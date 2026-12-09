@@ -17,6 +17,7 @@ import {
   p,
   pair,
   random,
+  type Random,
   Replica,
   schema,
   settle,
@@ -32,6 +33,157 @@ afterEach(() => {
 });
 
 const WORDS = ["a", "b", "aa", "the ", "x", " ", "é", "🙂", "👍🏽", "aaa", "ab"];
+
+type Done = { kind: string; detail?: string };
+
+/** One random thing a person does in an editor. `kind` says what really happened. */
+const act = (replica: Replica, rng: Random): Done => {
+  const { state } = replica;
+  const { $head, $from, $to, empty } = state.selection;
+  const across = !empty && !$from.sameParent($to);
+  if (!empty && rng.below(3) === 0) {
+    // A mark on an inline node is not stored (see the limits at the end of
+    // this file): only over text.
+    let plain = true;
+    state.doc.nodesBetween($from.pos, $to.pos, (node) => {
+      plain = plain && (node.isText || !node.isInline);
+    });
+    if (!plain) {
+      return { kind: "nothing" };
+    }
+    const mark = rng.below(2) ? schema.marks.bold : schema.marks.italic;
+    const has = state.doc.rangeHasMark($from.pos, $to.pos, mark);
+    replica.dispatch(
+      has
+        ? state.tr.removeMark($from.pos, $to.pos, mark)
+        : state.tr.addMark($from.pos, $to.pos, mark.create()),
+    );
+    return { kind: has ? "remove a mark" : "add a mark", detail: mark.name };
+  }
+  const roll = rng.below(100);
+  if (roll < 38) {
+    const word = WORDS[rng.below(WORDS.length)] ?? "a";
+    replica.type(word);
+    const kind = empty
+      ? "type"
+      : across
+        ? "type over blocks"
+        : "type over a selection";
+    return { kind, detail: JSON.stringify(word) };
+  }
+  if (roll < 53) {
+    const all = replica.carets();
+    const pos = all[rng.below(all.length)] ?? 1;
+    const how = rng.below(6);
+    if (how < 4) {
+      // A selection inside one block (how 0) or to anywhere on the page.
+      const $pos = state.doc.resolve(pos);
+      const reach =
+        how === 0
+          ? all.filter((at) => at >= $pos.start() && at <= $pos.end())
+          : all;
+      const other = reach[rng.below(reach.length)] ?? pos;
+      replica.dispatch(
+        state.tr.setSelection(TextSelection.create(state.doc, pos, other)),
+      );
+      const { $from: a, $to: b } = replica.state.selection;
+      const kind =
+        pos === other
+          ? "caret"
+          : a.sameParent(b)
+            ? "select"
+            : "select over blocks";
+      return { kind, detail: `${pos}-${other}` };
+    }
+    replica.caretAt(pos);
+    return { kind: "caret", detail: String(pos) };
+  }
+  if (roll < 66) {
+    if (!empty) {
+      replica.dispatch(state.tr.deleteSelection());
+      return { kind: across ? "delete over blocks" : "delete selection" };
+    }
+    if ($head.parentOffset > 0) {
+      const before = $head.nodeBefore;
+      let size = 1;
+      if (before?.isText) {
+        const code = (before.text ?? "").charCodeAt(
+          (before.text ?? "").length - 1,
+        );
+        size = code >= 0xdc00 && code <= 0xdfff ? 2 : 1;
+      }
+      replica.dispatch(state.tr.delete($head.pos - size, $head.pos));
+      return { kind: "backspace" };
+    }
+    const boundary = $head.before();
+    const above = state.doc.resolve(boundary).nodeBefore;
+    if (boundary > 0 && above?.isTextblock && $head.parent.isTextblock) {
+      replica.dispatch(state.tr.join(boundary));
+      return { kind: "join" };
+    }
+    return { kind: "nothing" };
+  }
+  if (roll < 76) {
+    if (empty && $head.parent.isTextblock && $head.depth === 1) {
+      replica.dispatch(state.tr.split($head.pos));
+      return { kind: "enter" };
+    }
+    return { kind: "nothing" };
+  }
+  if (roll < 82) {
+    const kinds = [
+      { type: schema.nodes.paragraph, attrs: {} },
+      { type: schema.nodes.heading, attrs: { level: 1 + rng.below(3) } },
+      {
+        type: schema.nodes.callout,
+        attrs: { tone: rng.below(2) ? "tip" : "note" },
+      },
+    ];
+    const kind = kinds[rng.below(kinds.length)];
+    const same = $head.parent.type === kind.type;
+    replica.dispatch(
+      state.tr.setNodeMarkup($head.before(), kind.type, kind.attrs),
+    );
+    return {
+      kind: same ? "change attributes" : "turn into",
+      detail: kind.type.name,
+    };
+  }
+  if (roll < 84) {
+    if (state.doc.childCount > 1) {
+      replica.dispatch(state.tr.delete($head.before(), $head.after()));
+      return { kind: "delete block" };
+    }
+    return { kind: "nothing" };
+  }
+  if (roll < 86) {
+    const count = state.doc.childCount;
+    if (count > 2) {
+      const from = rng.below(count);
+      const to = (from + 1 + rng.below(count - 1)) % count;
+      replica.move(from, to);
+      return { kind: "move a block", detail: `${from} to ${to}` };
+    }
+    return { kind: "nothing" };
+  }
+  if (roll < 89) {
+    // Without the marks at the caret: a mark on an inline node is not stored.
+    replica.dispatch(
+      state.tr.replaceSelectionWith(
+        schema.nodes.mention.create({ name: "m" }),
+        false,
+      ),
+    );
+    return {
+      kind: empty ? "insert an inline node" : "replace by an inline node",
+    };
+  }
+  // Loro says whether there was anything to undo or redo.
+  if (roll < 95) {
+    return { kind: replica.undo() ? "undo" : "nothing to undo" };
+  }
+  return { kind: replica.redo() ? "redo" : "nothing to redo" };
+};
 
 type Edit = (state: EditorState) => Transaction;
 
@@ -278,6 +430,96 @@ describe("inline nodes", () => {
     expect(a.text).toBe(b.text);
     expect(a.text).toContain("Z");
   });
+});
+
+// Everything else a person does, by three people at once, with deliveries in
+// between. After every step each editor must show exactly what its Loro
+// document describes; at the end all three must show the same.
+describe("random sessions", () => {
+  it("stays equal to the Loro document and converges, over 300 sessions", () => {
+    const tally = new Map<string, number>();
+    let kept = 0;
+    for (let seed = 1; seed <= 300; seed++) {
+      const rng = random(seed * 7919);
+      const replicas = team(["a", "b", "c"], seed);
+      connect(replicas);
+      const log: string[] = [];
+      for (let step = 0; step < 120; step++) {
+        const replica = replicas[rng.below(replicas.length)];
+        let done: Done;
+        try {
+          if (rng.below(4) === 0) {
+            const from = replicas[rng.below(replicas.length)];
+            if (from === replica) {
+              continue;
+            }
+            const count = 1 + rng.below(6);
+            replica.receive(from, count);
+            done = { kind: "receive", detail: `${count} from ${from.name}` };
+          } else {
+            done = act(replica, rng);
+          }
+          log.push(`${replica.name}: ${done.kind} ${done.detail ?? ""}`);
+          tally.set(done.kind, (tally.get(done.kind) ?? 0) + 1);
+          replica.check(`seed ${seed} step ${step}`);
+        } catch (cause) {
+          throw new Error(
+            `seed ${seed} step ${step}, after:\n${log.slice(-12).join("\n")}\n${String(cause)}`,
+            { cause },
+          );
+        }
+      }
+      settle(replicas);
+      const first = replicas[0];
+      const shown: Node = first.state.doc;
+      for (const replica of replicas) {
+        replica.check(`seed ${seed} at the end`);
+        expect(
+          replica.state.doc.toJSON(),
+          `seed ${seed}: ${replica.name} differs`,
+        ).toEqual(shown.toJSON());
+        expect(
+          replica.doc.toJSON(),
+          `seed ${seed}: Loro documents differ`,
+        ).toEqual(first.doc.toJSON());
+        kept += replica.kept;
+      }
+    }
+    // Every kind of action really happened, counted by what it did.
+    console.info(
+      `TALLY ${JSON.stringify(Object.fromEntries([...tally].sort(([x], [y]) => x.localeCompare(y))))}`,
+    );
+    console.info(
+      `KEPT ${kept} untouched blocks checked to keep their container`,
+    );
+    for (const kind of [
+      "type",
+      "type over a selection",
+      "type over blocks",
+      "caret",
+      "select",
+      "select over blocks",
+      "delete selection",
+      "delete over blocks",
+      "backspace",
+      "join",
+      "enter",
+      "turn into",
+      "change attributes",
+      "delete block",
+      "insert an inline node",
+      "replace by an inline node",
+      "add a mark",
+      "remove a mark",
+      "undo",
+      "redo",
+    ]) {
+      expect(
+        tally.get(kind) ?? 0,
+        `too few "${kind}" in the sessions`,
+      ).toBeGreaterThan(30);
+    }
+  }, 240_000);
 });
 
 // Someone else changes the blocks around a caret. What should happen is what
@@ -713,6 +955,91 @@ describe("a long page", () => {
     settle([a, b]);
     expect(b.text).toBe(a.text);
     b.check("at the end");
+  });
+});
+
+// Two changes that are each fine can leave Loro with content the schema
+// refuses. Every editor then shows the same completed content, and none
+// writes it: each of them would write its own.
+describe("content that the schema refuses", () => {
+  const three = (): Replica[] => {
+    const all = [
+      new Replica("a", 11n),
+      new Replica("b", 12n),
+      new Replica("c", 13n),
+    ];
+    connect(all);
+    return all;
+  };
+  const blocksInLoro = (replica: Replica) =>
+    (replica.doc.getMap("doc").toJSON() as { children: unknown[] }).children;
+
+  it("shows one empty paragraph to everyone when two people delete one of the last two blocks each, and writes it when someone types", () => {
+    const [a, b, c] = three();
+    a.fill(p("one"), p("two"));
+    settle([a, b, c]);
+    a.dispatch(a.state.tr.delete(0, 5));
+    b.dispatch(b.state.tr.delete(5, 10));
+    c.receive(a, 99);
+    c.receive(b, 99);
+    settle([a, b, c]);
+    for (const replica of [a, b, c]) {
+      expect(replica.state.doc.toJSON()).toEqual({
+        type: "doc",
+        content: [{ type: "paragraph" }],
+      });
+      // Nobody wrote the paragraph: three people would have written three.
+      expect(blocksInLoro(replica)).toEqual([]);
+    }
+    c.caretAt(1);
+    c.type("hi");
+    settle([a, b, c]);
+    for (const replica of [a, b, c]) {
+      expect(replica.text).toBe("hi");
+      expect(replica.inside()).toEqual([["hi"]]);
+      replica.check("after typing in the paragraph");
+    }
+  });
+
+  it("shows one empty item to everyone when two people delete one of the two items of a list each, and writes it when someone types", () => {
+    const item = (text: string) => schema.node("listItem", null, [p(text)]);
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const [a, b, c] = three();
+    a.fill(
+      p("x"),
+      schema.node("bulletList", null, [item("one"), item("two")]),
+      p("y"),
+    );
+    settle([a, b, c]);
+    a.dispatch(a.state.tr.delete(4, 11));
+    b.dispatch(b.state.tr.delete(11, 18));
+    c.receive(a, 99);
+    c.receive(b, 99);
+    settle([a, b, c]);
+    const itemsInLoro = (replica: Replica) =>
+      (blocksInLoro(replica)[1] as { children: unknown[] }).children.length;
+    for (const replica of [a, b, c]) {
+      expect(replica.state.doc.child(1).toJSON()).toEqual({
+        type: "bulletList",
+        content: [{ type: "listItem", content: [{ type: "paragraph" }] }],
+      });
+      expect(itemsInLoro(replica)).toBe(0);
+    }
+    // Typing elsewhere does not write the item either.
+    a.caretAt(1 + 1);
+    a.type("!");
+    settle([a, b, c]);
+    expect(itemsInLoro(b)).toBe(0);
+    c.caretAt(7); // in the paragraph of the item
+    c.type("hi");
+    settle([a, b, c]);
+    for (const replica of [a, b, c]) {
+      expect(replica.text).toBe("x!\nhi\ny");
+      expect(itemsInLoro(replica)).toBe(1);
+      replica.check("after typing in the item");
+    }
+    expect(errors).not.toHaveBeenCalled();
+    errors.mockRestore();
   });
 });
 

@@ -155,6 +155,35 @@ function childrenSpliced(
   lists.get(list.id)?.splice(index, removed, ...added);
 }
 
+/**
+ * Nodes that hold more than their Loro container does: Loro had content that
+ * the schema refuses (two people each deleted one of the last two blocks, and
+ * the page is left with none), and what the schema requires was added.
+ *
+ * Every editor adds the same, so everyone sees the same page. Nothing is
+ * written to Loro for it: each person who received the change would write a
+ * filler of their own. It is written when someone changes the node, and until
+ * then its children are not taken as the children Loro has.
+ */
+const FILLED_NODES = new WeakSet<Node>();
+/** What was added to them: nodes that no Loro container backs yet. */
+const FILLER_NODES = new WeakSet<Node>();
+
+/** A node was completed for the schema: note what no container backs. */
+function markFilled(node: Node) {
+  FILLED_NODES.add(node);
+  node.descendants((child) => {
+    if (!WEAK_NODE_TO_LORO_CONTAINER_MAPPING.has(child)) {
+      FILLER_NODES.add(child);
+    }
+  });
+}
+
+/** Whether a node was added for the schema and is not in Loro yet. */
+export function isFillerNode(node: Node): boolean {
+  return FILLER_NODES.has(node);
+}
+
 export function createNodeFromLoroObj(
   schema: Schema,
   obj: LoroNode,
@@ -188,11 +217,26 @@ export function createNodeFromLoroObj(
 
     try {
       retval = schema.node(nodeName, attributes.toJSON(), mappedChildren);
-      WEAK_NODE_TO_LORO_CONTAINER_MAPPING.set(retval, obj.id);
     } catch (e) {
       // An error occurred while creating the node.
-      // This is probably a result of a concurrent action.
-      console.error(e);
+      // This is probably a result of a concurrent action: two people each
+      // deleted one of the last two blocks, and the document is left with
+      // none. Keep the node, with what the schema requires added to it.
+      try {
+        retval =
+          schema.nodes[nodeName]?.createAndFill(
+            attributes.toJSON(),
+            mappedChildren,
+          ) ?? null;
+      } catch {
+        // Not even then, such as without an attribute the type requires.
+        retval = null;
+      }
+      if (retval == null) {
+        console.error(e);
+      } else {
+        markFilled(retval);
+      }
     }
   } else if (obj instanceof LoroText) {
     retval = [];
@@ -853,8 +897,12 @@ export function updateLoroMap(
     // This container already equals this very node.
     return;
   }
+  // The children of a node that was completed for the schema are not those
+  // of its container: compare with what Loro has.
   const known =
-    previous == null || Array.isArray(previous) ? undefined : previous;
+    previous == null || Array.isArray(previous) || FILLED_NODES.has(previous)
+      ? undefined
+      : previous;
 
   if (!eqNodeName(obj, node)) {
     // The container stays, with its children, when the type of a block
@@ -1634,6 +1682,9 @@ export function adoptEditorNodes(
   }
   mapping.set(obj.id, node);
   WEAK_NODE_TO_LORO_CONTAINER_MAPPING.set(node, obj.id);
+  if (FILLED_NODES.has(built)) {
+    markFilled(node);
+  }
 
   const children = obj.get(CHILDREN_KEY);
   const nodeChildren = normalizeNodeContent(node);
