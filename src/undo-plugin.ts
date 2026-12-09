@@ -38,7 +38,7 @@ export const LoroUndoPlugin = (props: LoroUndoPluginProps): Plugin => {
           isUndoing: { current: false },
         };
       },
-      apply: (_tr, state, oldEditorState, _newEditorState) => {
+      apply: (tr, state, oldEditorState, _newEditorState) => {
         const undoState = loroUndoPluginKey.getState(oldEditorState);
         const loroState = loroSyncPluginKey.getState(oldEditorState);
         if (!undoState || !loroState) {
@@ -47,7 +47,13 @@ export const LoroUndoPlugin = (props: LoroUndoPluginProps): Plugin => {
 
         const canUndo = undoState.undoManager.canUndo();
         const canRedo = undoState.undoManager.canRedo();
-        {
+        // A change made by someone else has already been applied to the Loro
+        // document, which the previous editor state no longer matches: its
+        // selection cannot be looked up there. The "doc-changed" transaction
+        // that follows reads it from a state that does match.
+        const fromLoro =
+          tr.getMeta(loroSyncPluginKey)?.type === "non-local-updates";
+        if (!fromLoro) {
           const { anchor, focus } = convertPmSelectionToCursors(
             oldEditorState.doc,
             oldEditorState.selection,
