@@ -118,6 +118,43 @@ function localChangeHint(
   };
 }
 
+/**
+ * The ids of the children in each list of children, as last read from Loro,
+ * for each mapping. Reading the list of a page of thousands of blocks costs
+ * more than everything else done for a change that someone else made, so it
+ * is read once and then kept in step: by the write path when it adds or
+ * removes a child, and by `clearChangedNodes` when Loro reports a change of
+ * the list.
+ */
+const CHILD_IDS = new WeakMap<
+  LoroNodeMapping,
+  Map<ContainerID, ContainerID[]>
+>();
+
+function childIdsOf(mapping: LoroNodeMapping): Map<ContainerID, ContainerID[]> {
+  let ids = CHILD_IDS.get(mapping);
+  if (ids == null) {
+    ids = new Map();
+    CHILD_IDS.set(mapping, ids);
+  }
+  return ids;
+}
+
+/** The write path changed a list of children: keep the ids read from it in step. */
+function childrenSpliced(
+  mapping: LoroNodeMapping,
+  list: LoroList,
+  index: number,
+  removed: number,
+  added: ContainerID[] = [],
+) {
+  const lists = CHILD_IDS.get(mapping);
+  if (lists == null || lists.size === 0) {
+    return;
+  }
+  lists.get(list.id)?.splice(index, removed, ...added);
+}
+
 export function createNodeFromLoroObj(
   schema: Schema,
   obj: LoroNode,
@@ -147,10 +184,7 @@ export function createNodeFromLoroObj(
       throw new Error("Invalid nodeName");
     }
 
-    const mappedChildren = children
-      .toArray()
-      .flatMap((child) => createNodeFromLoroObj(schema, child as any, mapping))
-      .filter((n) => n !== null);
+    const mappedChildren = createChildrenFromLoro(schema, children, mapping);
 
     try {
       retval = schema.node(nodeName, attributes.toJSON(), mappedChildren);
@@ -197,6 +231,55 @@ export function createNodeFromLoroObj(
   return retval;
 }
 
+/** The nodes for a list of children, reading from Loro only what is not known. */
+function createChildrenFromLoro(
+  schema: Schema,
+  children: LoroChildrenListType,
+  mapping: LoroNodeMapping,
+): Node[] {
+  const lists = childIdsOf(mapping);
+  const listId = children.id;
+  const ids = lists.get(listId);
+  const nodes: Node[] = [];
+  const add = (built: Node | Node[] | null) => {
+    if (Array.isArray(built)) {
+      nodes.push(...built);
+    } else if (built != null) {
+      nodes.push(built);
+    }
+  };
+  if (ids != null && ids.length === children.length) {
+    let inStep = true;
+    for (let index = 0; index < ids.length && inStep; index++) {
+      const known = mapping.get(ids[index]);
+      if (known != null) {
+        add(known);
+        continue;
+      }
+      const child = children.get(index) as LoroContainer | undefined;
+      if (child == null || child.id !== ids[index]) {
+        // Not the list that was read: read it again.
+        inStep = false;
+        break;
+      }
+      add(createNodeFromLoroObj(schema, child as any, mapping));
+    }
+    if (inStep) {
+      return nodes;
+    }
+    nodes.length = 0;
+  }
+  const all = children.toArray();
+  lists.set(
+    listId,
+    all.map((child) => (child as LoroContainer).id),
+  );
+  for (const child of all) {
+    add(createNodeFromLoroObj(schema, child as any, mapping));
+  }
+  return nodes;
+}
+
 export function createLoroChild(
   parentList: LoroChildrenListType,
   pos: number | null,
@@ -214,9 +297,9 @@ export function createLoroText(
   nodes: Node[],
   mapping: LoroNodeMapping,
 ): LoroText {
-  const obj = parentList
-    .insertContainer(pos ?? parentList.length, new LoroText())
-    .getAttached()!;
+  const index = pos ?? parentList.length;
+  const obj = parentList.insertContainer(index, new LoroText()).getAttached()!;
+  childrenSpliced(mapping, parentList, index, 0, [obj.id]);
 
   const delta: Delta<string>[] = nodes.map((node) => ({
     insert: node.text!,
@@ -732,9 +815,11 @@ export function createLoroMap(
   node: Node,
   mapping: LoroNodeMapping,
 ): LoroMap {
+  const index = pos ?? parentList.length;
   const obj = parentList
-    .insertContainer(pos ?? parentList.length, new LoroMap())
+    .insertContainer(index, new LoroMap())
     .getAttached()! as LoroNode;
+  childrenSpliced(mapping, parentList, index, 0, [obj.id]);
 
   obj.set("nodeName", node.type.name);
 
@@ -761,8 +846,15 @@ export function updateLoroMap(
   mapping: LoroNodeMapping,
   hint: LocalChangeHint | null = null,
 ) {
+  const previous = mapping.get(obj.id);
   mapping.set(obj.id, node);
   WEAK_NODE_TO_LORO_CONTAINER_MAPPING.set(node, obj.id);
+  if (previous === node) {
+    // This container already equals this very node.
+    return;
+  }
+  const known =
+    previous == null || Array.isArray(previous) ? undefined : previous;
 
   if (!eqNodeName(obj, node)) {
     // The container stays, with its children, when the type of a block
@@ -772,7 +864,7 @@ export function updateLoroMap(
   }
 
   updateLoroMapAttributes(obj, node, mapping);
-  updateLoroMapChildren(obj, node, mapping, hint);
+  updateLoroMapChildren(obj, node, mapping, hint, known);
 }
 
 /**
@@ -1030,6 +1122,7 @@ function updateInlineChildren(
         }
       }
       loroChildren.delete(removed[j].index, count);
+      childrenSpliced(mapping, loroChildren, removed[j].index, count);
     }
     // The LoroTexts that were around the removed nodes now follow one another.
     const texts = oldGaps.slice(left, oldCount - right + 1).flat();
@@ -1112,6 +1205,8 @@ export function updateLoroMapChildren(
   node: Node,
   mapping: LoroNodeMapping,
   hint: LocalChangeHint | null = null,
+  /** The node this container was last known to equal, if any. */
+  previous?: Node,
 ): void {
   if (node.inlineContent) {
     updateInlineChildren(obj, node, mapping, hint);
@@ -1128,8 +1223,22 @@ export function updateLoroMapChildren(
   let left = 0;
   let right = 0;
 
+  // A node that holds blocks, such as the document itself, and that was last
+  // known to equal `previous`, child for child. Its unchanged children are
+  // then found by comparing ProseMirror nodes, and only the changed ones are
+  // read from Loro: a keystroke does not cost a read of every block.
+  const known =
+    previous != null &&
+    !previous.inlineContent &&
+    previous.childCount === loroChildLength
+      ? previous
+      : null;
+
   // Whether the child of Loro at `loroIndex` is known to be this very node.
   const isSame = (loroIndex: number, child: Node | Node[]): boolean => {
+    if (known != null) {
+      return known.child(loroIndex) === child;
+    }
     const loroChild = loroChildren.get(loroIndex);
     return (
       loroChild != null &&
@@ -1140,6 +1249,9 @@ export function updateLoroMapChildren(
 
   // The node that the child of Loro at `loroIndex` was last known to be.
   const nodeAt = (loroIndex: number): Node | undefined => {
+    if (known != null) {
+      return known.child(loroIndex);
+    }
     const loroChild = loroChildren.get(loroIndex);
     const mapped = isContainer(loroChild)
       ? mapping.get(loroChild.id)
@@ -1150,11 +1262,15 @@ export function updateLoroMapChildren(
   // Whether it has the content of this node. If so, the node takes its place
   // in the mapping, with everything under it.
   const isEqual = (loroIndex: number, child: Node | Node[]): boolean => {
+    if (known != null && !known.child(loroIndex).eq(child as Node)) {
+      return false;
+    }
     const loroChild = loroChildren.get(loroIndex);
     if (loroChild == null || !isContainer(loroChild)) {
       return loroChild != null;
     }
     if (
+      known == null &&
       !eqMappedNode(mapping.get(loroChild.id), child) &&
       !eqLoroObjNode(loroChild, child)
     ) {
@@ -1355,6 +1471,7 @@ export function updateLoroMapChildren(
           mapping.delete(leftLoro.id);
         }
         loroChildren.delete(loroLeft, 1);
+        childrenSpliced(mapping, loroChildren, loroLeft, 1);
         createLoroChild(loroChildren, loroLeft, leftNode, mapping);
         offset += leftNode.nodeSize;
         loroLeft += 1;
@@ -1384,6 +1501,7 @@ export function updateLoroMapChildren(
         count += 1;
       }
       loroChildren.delete(loroLeft, count);
+      childrenSpliced(mapping, loroChildren, loroLeft, count);
     }
 
     // What ProseMirror has and Loro does not yet.
@@ -1474,11 +1592,17 @@ export function clearChangedNodes(
   event: LoroEventBatch,
   mapping: LoroNodeMapping,
 ) {
+  const lists = CHILD_IDS.get(mapping);
   for (const e of event.events) {
+    mapping.delete(e.target);
+    // A list of children that changed is read again.
+    lists?.delete(e.target);
     const obj = doc.getContainerById(e.target);
-    mapping.delete(obj!.id);
+    if (obj == null) {
+      continue;
+    }
 
-    let parentObj = obj!.parent();
+    let parentObj = obj.parent();
     while (parentObj) {
       mapping.delete(parentObj!.id);
       parentObj = parentObj!.parent();

@@ -3,7 +3,7 @@
 // one piece, their caret stays in their text, what they type is kept. That an
 // editor equals its Loro document and that everyone ends up with the same
 // document is checked too, but says nothing about whose text lands where.
-import { LoroDoc } from "loro-crdt";
+import { LoroDoc, LoroList } from "loro-crdt";
 import type { Node } from "prosemirror-model";
 import {
   type EditorState,
@@ -659,6 +659,61 @@ describe("a sentence among other changes", () => {
     );
     expect(retyped).toBeGreaterThan(100);
   }, 240_000);
+});
+
+// Limits. A block is one Loro container and Loro has no way to move text from
+// one container to another, so a join or an Enter is written as "delete here,
+// insert there". What someone else typed at the same moment into the text
+// that was deleted stays where it was typed, or goes with its block.
+// Reading the list of blocks from Loro costs more than everything else done
+// for a change on a long page. The ids of the blocks are kept instead, and
+// followed through the changes that the editor writes itself.
+describe("a long page", () => {
+  it("does not read the list of blocks again when someone else types, also after local Enter and deletion", () => {
+    const [a, b] = pair();
+    a.fill(...Array.from({ length: 60 }, (_, i) => p(`line ${i}`)));
+    settle([a, b]);
+    // Counted only while a change is received: the harness reads the list
+    // itself around each local change.
+    const toArray = LoroList.prototype.toArray;
+    let receiving = false;
+    let longReads = 0;
+    const reads = vi
+      .spyOn(LoroList.prototype, "toArray")
+      .mockImplementation(function (this: LoroList) {
+        if (receiving && this.length >= 50) {
+          longReads++;
+        }
+        return toArray.call(this);
+      });
+    const receive = () => {
+      receiving = true;
+      a.receive(b, 99);
+      receiving = false;
+    };
+
+    b.caretAt(b.carets().at(-1)!);
+    b.type("!");
+    receive();
+    expect(a.text.endsWith("line 59!")).toBe(true);
+
+    // The editor adds a block and removes another: the ids follow.
+    a.caretAt(1 + 4);
+    a.dispatch(a.state.tr.split(a.state.selection.head));
+    const third = a.state.doc.child(0).nodeSize + a.state.doc.child(1).nodeSize;
+    a.dispatch(a.state.tr.delete(third, third + a.state.doc.child(2).nodeSize));
+    b.type("?");
+    receive();
+    expect(longReads).toBe(0);
+    reads.mockRestore();
+
+    expect(a.text.startsWith("line\n 0\nline 2\n")).toBe(true);
+    expect(a.text.endsWith("line 59!?")).toBe(true);
+    a.check("after changes on both sides");
+    settle([a, b]);
+    expect(b.text).toBe(a.text);
+    b.check("at the end");
+  });
 });
 
 describe("undo", () => {
