@@ -382,6 +382,7 @@ function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
     }
   }
 
+  tr.setMeta("addToHistory", false);
   tr.setMeta(loroSyncPluginKey, {
     type: "non-local-updates",
   });
