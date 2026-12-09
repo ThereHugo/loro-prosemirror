@@ -149,6 +149,20 @@ export const LoroSyncPlugin = (props: LoroSyncPluginProps): Plugin => {
         update: (_view: EditorView, _prevState: EditorState) => {},
         destroy: () => {
           clearTimeout(timeoutId);
+          // ProseMirror destroys the plugin views both when the editor goes
+          // and when its plugins change, and in the second case makes new
+          // ones whose `init` takes over the subscription. Which of the two
+          // it is shows only once it is done: until then the subscription
+          // stays, so that no change from Loro is missed.
+          setTimeout(() => {
+            if (
+              view.isDestroyed ||
+              loroSyncPluginKey.getState(view.state) == null
+            ) {
+              SUBSCRIPTIONS.get(view)?.();
+              SUBSCRIPTIONS.delete(view);
+            }
+          }, 0);
         },
       };
     },
@@ -223,6 +237,14 @@ function rememberSelection(
   }
 }
 
+/**
+ * The subscription to the Loro document behind each editor view. It belongs
+ * to the view, which stays the same when its state or its plugins change:
+ * the state that made a subscription may not be the one the view has when
+ * it is time to end it.
+ */
+const SUBSCRIPTIONS = new WeakMap<EditorView, () => void>();
+
 // This is called when the plugin's state is associated with an editor view
 function init(view: EditorView) {
   if (view.isDestroyed) {
@@ -231,9 +253,8 @@ function init(view: EditorView) {
 
   const state = loroSyncPluginKey.getState(view.state) as LoroSyncPluginState;
 
-  let docSubscription = state.docSubscription;
-
-  docSubscription?.();
+  let docSubscription: () => void;
+  SUBSCRIPTIONS.get(view)?.();
 
   if (state.containerId) {
     docSubscription = state
@@ -246,6 +267,7 @@ function init(view: EditorView) {
       updateNodeOnLoroEvent(view, event),
     );
   }
+  SUBSCRIPTIONS.set(view, docSubscription);
 
   const innerDoc = rootOf(state);
 
@@ -472,7 +494,11 @@ function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
     return;
   }
 
-  const state = loroSyncPluginKey.getState(view.state) as LoroSyncPluginState;
+  const state = loroSyncPluginKey.getState(view.state);
+  if (state == null) {
+    // The sync plugin was taken out of this editor.
+    return;
+  }
   state.changedBy = event.by;
   if (event.by === "local" && event.origin !== "undo") {
     return;
