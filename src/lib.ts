@@ -765,11 +765,37 @@ export function updateLoroMap(
   WEAK_NODE_TO_LORO_CONTAINER_MAPPING.set(node, obj.id);
 
   if (!eqNodeName(obj, node)) {
-    throw new Error("node name mismatch!");
+    // The container stays, with its children, when the type of a block
+    // changes, so that what someone else is typing in it at the same moment
+    // is kept. See `keepsContainerOnRename` for when this is done.
+    obj.set(NODE_NAME_KEY, node.type.name);
   }
 
   updateLoroMapAttributes(obj, node, mapping);
   updateLoroMapChildren(obj, node, mapping, hint);
+}
+
+/**
+ * Whether a Loro node can become `node`, of another type, in place. Only
+ * between textblocks that take the same content and the same marks: whatever
+ * someone else puts into the container at the same moment then fits the new
+ * type as well.
+ */
+function keepsContainerOnRename(obj: LoroMap, node: Node): boolean {
+  const type = storedNodeType(obj, node.type.schema);
+  return (
+    type != null &&
+    type.isTextblock &&
+    node.type.isTextblock &&
+    type.spec.content === node.type.spec.content &&
+    type.spec.marks === node.type.spec.marks
+  );
+}
+
+/** The type a Loro node has in `schema`, if `schema` has it. */
+function storedNodeType(obj: LoroMap, schema: Schema) {
+  const name = obj.get(NODE_NAME_KEY);
+  return typeof name === "string" ? schema.nodes[name] ?? null : null;
 }
 
 export function getLoroMapAttributes(
@@ -1313,6 +1339,16 @@ export function updateLoroMapChildren(
         updateLoroMap(rightLoro as LoroNode, rightNode as Node, mapping, hint);
         loroRight += 1;
         nodeRight += 1;
+      } else if (
+        leftLoro instanceof LoroMap &&
+        freeFor(leftLoro, leftNode) &&
+        keepsContainerOnRename(leftLoro, leftNode)
+      ) {
+        // The same block, turned into another type.
+        updateLoroMap(leftLoro as LoroNode, leftNode, mapping, hint);
+        offset += leftNode.nodeSize;
+        loroLeft += 1;
+        nodeLeft += 1;
       } else {
         // recreate the element at left
         if (isContainer(leftLoro)) {

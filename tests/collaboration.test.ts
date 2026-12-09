@@ -30,6 +30,8 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+const WORDS = ["a", "b", "aa", "the ", "x", " ", "é", "🙂", "👍🏽", "aaa", "ab"];
+
 type Edit = (state: EditorState) => Transaction;
 
 describe("typing at the same place", () => {
@@ -280,6 +282,45 @@ describe("inline nodes", () => {
 // Someone else changes the blocks around a caret. What should happen is what
 // a person expects: their caret stays in their text, their typing is kept.
 describe("while someone else changes the block", () => {
+  it("keeps what one types in a block that the other turns into a heading", () => {
+    const [a, b] = pair();
+    a.fill(p("hello world"));
+    settle([a, b]);
+    b.caretAt(1 + 5);
+    b.type(" there");
+    a.caretAt(1 + 3);
+    a.dispatch(a.state.tr.setNodeMarkup(0, schema.nodes.heading, { level: 2 }));
+    settle([a, b]);
+    for (const replica of [a, b]) {
+      expect(replica.state.doc.toJSON()).toEqual({
+        type: "doc",
+        content: [
+          {
+            type: "heading",
+            attrs: { level: 2 },
+            content: [{ type: "text", text: "hello there world" }],
+          },
+        ],
+      });
+    }
+  });
+
+  it("keeps one block when both change its type at the same moment", () => {
+    const [a, b] = pair();
+    a.fill(p("hello world"));
+    settle([a, b]);
+    a.dispatch(a.state.tr.setNodeMarkup(0, schema.nodes.heading, { level: 2 }));
+    b.dispatch(
+      b.state.tr.setNodeMarkup(0, schema.nodes.callout, { tone: "tip" }),
+    );
+    settle([a, b]);
+    expect(a.state.doc.childCount).toBe(1);
+    expect(a.text).toBe("hello world");
+    expect(b.state.doc.toJSON()).toEqual(a.state.doc.toJSON());
+    // One of the two types won, with attributes that fit it.
+    a.check("after both changed the type");
+  });
+
   it("keeps the caret in place when the other turns the block into a heading", () => {
     const [a, b] = pair();
     a.fill(p("hello world"));
@@ -465,6 +506,97 @@ describe("while someone else changes the block", () => {
   });
 });
 
+// One person types a sentence while two others type, change block types
+// anywhere, and press Enter in other blocks. The sentence stays whole.
+describe("a sentence among other changes", () => {
+  it("stays whole while others type, retype blocks and add blocks, over 300 interleavings", () => {
+    const sentence = "ALICE-types-this-sentence.";
+    let retyped = 0;
+    for (let seed = 1; seed <= 300; seed++) {
+      const rng = random(seed * 104729);
+      const replicas = team(["a", "b", "c"], seed);
+      connect(replicas);
+      const [a, ...others] = replicas;
+      a.fill(p("Before."), p("§ Mine: "), p("After."));
+      settle(replicas);
+      a.caretAt(a.state.doc.child(0).nodeSize + 1 + 8);
+      for (const other of others) {
+        other.caretAt(1);
+      }
+      let typed = 0;
+      while (typed < sentence.length) {
+        const roll = rng.below(10);
+        const other = others[rng.below(others.length)];
+        if (roll < 3) {
+          a.type(sentence[typed++]);
+        } else if (roll < 6) {
+          const to = replicas[rng.below(replicas.length)];
+          const from = replicas[rng.below(replicas.length)];
+          if (to !== from) {
+            to.receive(from, 1 + rng.below(4));
+          }
+        } else if (roll < 8) {
+          // Anywhere, and in a's block between its mark and its colon: before
+          // the sentence, not inside it.
+          const all = other.carets().filter((at) => {
+            const $at = other.state.doc.resolve(at);
+            const line = $at.parent.textContent;
+            if (!line.startsWith("§")) {
+              return true;
+            }
+            return (
+              $at.parentOffset > 0 && $at.parentOffset <= line.indexOf(":")
+            );
+          });
+          other.caretAt(all[rng.below(all.length)] ?? 1);
+          other.type(WORDS[rng.below(WORDS.length)] ?? "a");
+        } else if (roll < 9) {
+          const { $head } = other.state.selection;
+          const kind = rng.below(2)
+            ? schema.nodes.heading
+            : schema.nodes.callout;
+          if (
+            $head.parent.textContent.startsWith("§") &&
+            $head.parent.type !== kind
+          ) {
+            retyped++;
+          }
+          other.dispatch(other.state.tr.setNodeMarkup($head.before(), kind));
+        } else {
+          const { $head } = other.state.selection;
+          if (!$head.parent.textContent.startsWith("§")) {
+            other.dispatch(other.state.tr.split($head.pos));
+          }
+        }
+        for (const replica of replicas) {
+          replica.check(`seed ${seed}`);
+        }
+      }
+      settle(replicas);
+      for (const replica of replicas) {
+        expect(replica.text, `seed ${seed}`).toBe(a.text);
+        const mine = replica.text
+          .split("\n")
+          .filter((line) => line.startsWith("§"));
+        expect(
+          mine.length,
+          `seed ${seed}: ${JSON.stringify(replica.text)}`,
+        ).toBe(1);
+        expect(
+          mine[0],
+          `seed ${seed}: ${JSON.stringify(replica.text)}`,
+        ).toContain(sentence);
+      }
+    }
+    // The others really did change the type of the block being typed in, as
+    // each of them saw the page at that moment.
+    console.info(
+      `RETYPED ${retyped} changes of the typist's block to another type, over 300 runs`,
+    );
+    expect(retyped).toBeGreaterThan(100);
+  }, 240_000);
+});
+
 describe("undo", () => {
   // Loro's UndoManager moves the cursors it keeps by the index of their
   // character. A cursor bound to the character before the caret was carried
@@ -533,6 +665,21 @@ describe("moving a block", () => {
     expect(a.text).toBe("charlie\nalpha\nbravo\nnew");
     expect(b.text).toBe(a.text);
   });
+
+  it("does not put what one types in a block that the other moves into a block of another type added with the move", () => {
+    const [a, b] = pair();
+    a.fill(p("alpha"), p("bravo"), p("charlie"));
+    settle([a, b]);
+    b.caretAt(14 + 1 + 7); // the end of "charlie"
+    b.type("-B");
+    const charlie = a.state.doc.child(2);
+    const tr = a.state.tr.delete(14, 23).insert(0, charlie);
+    const heading = schema.node("heading", null, [schema.text("new")]);
+    a.dispatchMoving(charlie, tr.insert(tr.doc.content.size, heading));
+    settle([a, b]);
+    expect(a.text).toBe("charlie\nalpha\nbravo\nnew");
+    expect(b.text).toBe(a.text);
+  });
 });
 
 describe("known limits", () => {
@@ -565,6 +712,19 @@ describe("known limits", () => {
         (s) => s.tr.insertText("!", 1 + 13),
       ),
     ).toBe("one !\ntwo three");
+  });
+
+  // The second of them is a limit of this binding, not of Loro: a block
+  // keeps its container through a change of type only between textblocks
+  // that take the same content and marks.
+  it("loses what one types in a block that the other turns into a type with other content rules, at the same moment", () => {
+    expect(
+      both(
+        [p("hello world")],
+        (s) => s.tr.setNodeMarkup(0, schema.nodes.codeBlock),
+        (s) => s.tr.insertText(" there", 1 + 5),
+      ),
+    ).toBe("hello world");
   });
 
   it("leaves the text after an inline node that one inserts in the LoroText before it, away from what the other types at its end", () => {
@@ -668,6 +828,33 @@ describe("known limits", () => {
     }
     expect(a.text).toBe("hello world");
     expect(a.texts()).toEqual([6]);
+  });
+
+  // Each type writes its own attributes; the other's stay in the container
+  // until the block is next changed by someone.
+  it("leaves the attributes of both types in Loro when two people change the type of a block at the same moment", () => {
+    const [a, b] = pair();
+    a.fill(p("hello"));
+    settle([a, b]);
+    a.dispatch(a.state.tr.setNodeMarkup(0, schema.nodes.heading, { level: 2 }));
+    b.dispatch(
+      b.state.tr.setNodeMarkup(0, schema.nodes.callout, { tone: "tip" }),
+    );
+    settle([a, b]);
+    const stored = () =>
+      (
+        a.doc.getMap("doc").toJSON() as {
+          children: { nodeName: string; attributes: object }[];
+        }
+      ).children[0];
+    expect(stored()).toEqual({
+      nodeName: "callout",
+      attributes: { tone: "tip", level: 2 },
+      children: ["hello"],
+    });
+    a.caretAt(1);
+    a.type("!");
+    expect(stored().attributes).toEqual({ tone: "tip" });
   });
 
   it("doubles the end of a block when both press Enter in its middle at the same moment", () => {
