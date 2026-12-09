@@ -12,7 +12,16 @@ import {
 } from "prosemirror-state";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { connect, p, pair, random, schema, settle, team } from "./replica";
+import {
+  connect,
+  p,
+  pair,
+  random,
+  Replica,
+  schema,
+  settle,
+  team,
+} from "./replica";
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -336,6 +345,56 @@ describe("while someone else changes the block", () => {
     },
   );
 
+  it("keeps what one types in a block while the other presses Enter at its start", () => {
+    const [a, b] = pair();
+    a.fill(p("hello"));
+    settle([a, b]);
+    b.caretAt(1 + 5);
+    b.type(" world");
+    a.caretAt(1);
+    a.dispatch(a.state.tr.split(1));
+    settle([a, b]);
+    expect(a.text).toBe("\nhello world");
+    expect(b.text).toBe("\nhello world");
+  });
+
+  // Two blocks with the same content (two empty lines) must not be taken for
+  // one another.
+  it.each([
+    { name: "deletes", act: (a: Replica) => a.state.tr.delete(3, 5) },
+    {
+      name: "joins to the line above",
+      act: (a: Replica) => a.state.tr.join(3),
+    },
+  ])(
+    "keeps what one types on the second of two empty lines when the other $name the first",
+    ({ act }) => {
+      const [a, b] = pair();
+      a.fill(p("x"), p(""), p(""));
+      settle([a, b]);
+      b.caretAt(6);
+      b.type("typed-by-b");
+      a.dispatch(act(a));
+      settle([a, b]);
+      expect(a.text).toBe("x\ntyped-by-b");
+      expect(b.text).toBe("x\ntyped-by-b");
+    },
+  );
+
+  it("keeps two lines apart when one presses Enter above an empty line and types, and the other types on the empty line", () => {
+    const [a, b] = pair();
+    a.fill(p("abc"), p(""), p("end"));
+    settle([a, b]);
+    b.caretAt(6);
+    a.caretAt(4);
+    a.dispatch(a.state.tr.split(4));
+    a.type("typed-by-a");
+    b.type("typed-by-b");
+    settle([a, b]);
+    expect(a.text).toBe("abc\ntyped-by-a\ntyped-by-b\nend");
+    expect(b.text).toBe("abc\ntyped-by-a\ntyped-by-b\nend");
+  });
+
   it.each([
     {
       name: "after it, in another block",
@@ -440,6 +499,42 @@ describe("undo", () => {
   });
 });
 
+describe("moving a block", () => {
+  it("keeps what one types in a block that stays when the other moves another block past it", () => {
+    for (const [from, to, moved] of [
+      [0, 3, "bravo-B\ncharlie\ndelta\nalpha"],
+      [3, 0, "delta\nalpha\nbravo-B\ncharlie"],
+      [2, 1, "alpha\ncharlie\nbravo-B\ndelta"],
+    ] as const) {
+      const [a, b] = pair();
+      a.fill(p("alpha"), p("bravo"), p("charlie"), p("delta"));
+      settle([a, b]);
+      a.move(from, to);
+      b.caretAt(7 + 1 + 5); // the end of "bravo"
+      b.type("-B");
+      settle([a, b]);
+      expect(a.text).toBe(moved);
+      expect(b.text).toBe(moved);
+    }
+  });
+
+  // The moved block is created again. Its container is not given to another
+  // block of the same change, which would get what someone typed in it.
+  it("does not put what one types in a block that the other moves into a block added with the move", () => {
+    const [a, b] = pair();
+    a.fill(p("alpha"), p("bravo"), p("charlie"));
+    settle([a, b]);
+    b.caretAt(14 + 1 + 7); // the end of "charlie"
+    b.type("-B");
+    const charlie = a.state.doc.child(2);
+    const tr = a.state.tr.delete(14, 23).insert(0, charlie);
+    a.dispatchMoving(charlie, tr.insert(tr.doc.content.size, p("new")));
+    settle([a, b]);
+    expect(a.text).toBe("charlie\nalpha\nbravo\nnew");
+    expect(b.text).toBe(a.text);
+  });
+});
+
 describe("known limits", () => {
   const both = (base: Node[], aEdit: Edit, bEdit: Edit): string => {
     const [a, b] = pair();
@@ -500,6 +595,19 @@ describe("known limits", () => {
     expect(a.state.doc.firstChild?.child(1).marks.length).toBe(1);
     expect(b.state.doc.firstChild?.child(0).marks.length).toBe(1);
     expect(b.state.doc.firstChild?.child(1).marks.length).toBe(0);
+  });
+
+  // Loro cannot move a container in a list: the moved block is deleted and
+  // created again.
+  it("loses what one types in a block that the other moves, at the same moment", () => {
+    const [a, b] = pair();
+    a.fill(p("alpha"), p("bravo"), p("charlie"));
+    settle([a, b]);
+    a.move(0, 2);
+    b.caretAt(1 + 5);
+    b.type("-B");
+    settle([a, b]);
+    expect(b.text).toBe("bravo\ncharlie\nalpha");
   });
 
   // The same for a block put into a list, or taken out of one: it becomes a

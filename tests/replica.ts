@@ -280,6 +280,11 @@ export class Replica {
       at += tr.doc.child(i).nodeSize;
     }
     tr.insert(at, block);
+    this.dispatchMoving(block, tr);
+  }
+
+  /** Dispatch a transaction that, with what else it does, moves `block`. */
+  dispatchMoving(block: Node, tr: Transaction): void {
     this.moving = block;
     try {
       this.dispatch(tr);
