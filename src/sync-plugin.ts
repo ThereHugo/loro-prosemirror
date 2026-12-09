@@ -45,6 +45,8 @@ import { loroUndoPluginKey } from "./undo-plugin-key";
 type PluginTransactionType =
   | {
       type: "doc-changed";
+      /** Blocks the change moved: see `movedBlocks`. */
+      moved: ReadonlySet<Node>;
     }
   | {
       type: "non-local-updates";
@@ -93,6 +95,7 @@ export const LoroSyncPlugin = (props: LoroSyncPluginProps): Plugin => {
                 state.mapping,
                 newEditorState,
                 props.containerId,
+                meta.moved,
               );
             }
             // The editor and the Loro document agree again.
@@ -135,6 +138,7 @@ export const LoroSyncPlugin = (props: LoroSyncPluginProps): Plugin => {
       if (transactions.some((tr) => tr.docChanged)) {
         return newEditorState.tr.setMeta(loroSyncPluginKey, {
           type: "doc-changed",
+          moved: movedBlocks(transactions),
         });
       }
       return null;
@@ -150,6 +154,51 @@ export const LoroSyncPlugin = (props: LoroSyncPluginProps): Plugin => {
     },
   });
 };
+
+/**
+ * The blocks that a change took out and put back, as the same node objects:
+ * the ones that some step removed and some step inserted, in either order.
+ * Seen after the change alone, two neighbours that changed places cannot be
+ * told apart from the other one having moved. A block that a single step
+ * removes and puts back in the same place is counted too: this only says
+ * which blocks to give up first when not all can keep their containers
+ * (see `keptInOrder`).
+ */
+function movedBlocks(transactions: readonly Transaction[]): Set<Node> {
+  const removed = new Set<Node>();
+  const inserted = new Set<Node>();
+  const collect = (
+    doc: Node,
+    from: number,
+    to: number,
+    into: Set<Node>,
+  ): void => {
+    doc.nodesBetween(from, to, (node) => {
+      if (node.isInline) {
+        return false;
+      }
+      into.add(node);
+      return true;
+    });
+  };
+  for (const tr of transactions) {
+    tr.steps.forEach((step, index) => {
+      const before = tr.docs[index];
+      const after = index + 1 < tr.docs.length ? tr.docs[index + 1] : tr.doc;
+      step.getMap().forEach((oldStart, oldEnd, newStart, newEnd) => {
+        collect(before, oldStart, oldEnd, removed);
+        collect(after, newStart, newEnd, inserted);
+      });
+    });
+  }
+  const moved = new Set<Node>();
+  for (const node of inserted) {
+    if (removed.has(node)) {
+      moved.add(node);
+    }
+  }
+  return moved;
+}
 
 function rootOf(state: LoroSyncPluginState): LoroMap<LoroNodeContainerType> {
   return state.containerId

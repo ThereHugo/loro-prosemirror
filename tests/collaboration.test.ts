@@ -1674,6 +1674,105 @@ describe("moving a block", () => {
     expect(a.text).toBe("charlie\nalpha\nbravo\nnew");
     expect(b.text).toBe(a.text);
   });
+
+  // The end of the block at `index` of the page.
+  const endOf = (replica: Replica, index: number): number => {
+    let pos = 0;
+    for (let i = 0; i <= index; i++) {
+      pos += replica.state.doc.child(i).nodeSize;
+    }
+    return pos - 1;
+  };
+
+  // A move that swaps two neighbours is the same change as a move of the
+  // other one the other way. The change says which block moved: that one is
+  // written again, and the one it passes keeps its container.
+  it("keeps what one types in the neighbour a block changes places with, up or down, whichever of the two moves", () => {
+    for (const mover of [0, 1]) {
+      // The neighbour is at index `to` before the move, where the other
+      // types: the move has not reached them yet.
+      for (const [from, to, expected] of [
+        [1, 2, "alpha\ncharlie-T\nbravo\ndelta"],
+        [2, 1, "alpha\ncharlie\nbravo-T\ndelta"],
+        [0, 1, "bravo-T\nalpha\ncharlie\ndelta"],
+        [3, 2, "alpha\nbravo\ndelta\ncharlie-T"],
+      ] as const) {
+        const people = pair();
+        const moving = people[mover];
+        const typing = people[1 - mover];
+        moving.fill(p("alpha"), p("bravo"), p("charlie"), p("delta"));
+        settle(people);
+        moving.move(from, to);
+        typing.caretAt(endOf(typing, to));
+        typing.type("-T");
+        settle(people);
+        for (const person of people) {
+          expect(person.text, `${from} to ${to}, by ${moving.name}`).toBe(
+            expected,
+          );
+        }
+      }
+    }
+  });
+
+  it("keeps what one types in a block that another passes, however the transaction says the move", () => {
+    const base = ["alpha", "bravo", "charlie", "delta", "echo"];
+    for (const how of ["delete first", "insert first", "one step"] as const) {
+      for (const [from, to, expected] of [
+        [1, 3, "alpha\ncharlie-T\ndelta\nbravo\necho"],
+        [3, 1, "alpha\ndelta\nbravo\ncharlie-T\necho"],
+        [1, 2, "alpha\ncharlie-T\nbravo\ndelta\necho"],
+      ] as const) {
+        const [a, b] = pair();
+        a.fill(...base.map((text) => p(text)));
+        settle([a, b]);
+        a.move(from, to, how);
+        // The end of "charlie", before the move reaches b.
+        b.caretAt(7 + 7 + 1 + 7);
+        b.type("-T");
+        settle([a, b]);
+        const label = `${from} to ${to}, ${how}`;
+        expect(b.text, label).toBe(a.text);
+        if (how === "one step" && Math.abs(from - to) === 1) {
+          // One step that writes two neighbours again in the other order
+          // does not say which of them moved: what was typed in either is
+          // kept in it, or lost, never put in the other.
+          expect([expected, expected.replace("-T", "")], label).toContain(
+            a.text,
+          );
+        } else {
+          expect(a.text, label).toBe(expected);
+        }
+      }
+    }
+  });
+
+  it("keeps what one types in an empty paragraph that an empty paragraph moves past", () => {
+    for (const mover of [0, 1]) {
+      for (const [from, to, typeAt, expected] of [
+        // The second empty paragraph moves up: the first is now third.
+        [2, 1, 1, "x\n\nT\ny"],
+        // The first moves down: the second is now second.
+        [1, 2, 2, "x\nT\n\ny"],
+      ] as const) {
+        const people = pair();
+        const moving = people[mover];
+        const typing = people[1 - mover];
+        moving.fill(p("x"), p(""), p(""), p("y"));
+        settle(people);
+        moving.move(from, to);
+        // Before the move reaches it: in the block that does not move.
+        typing.caretAt(endOf(typing, typeAt));
+        typing.type("T");
+        settle(people);
+        for (const person of people) {
+          expect(person.text, `${from} to ${to}, by ${moving.name}`).toBe(
+            expected,
+          );
+        }
+      }
+    }
+  });
 });
 
 // ProseMirror's copy-drag (Alt-drag) keeps whole blocks as the same node

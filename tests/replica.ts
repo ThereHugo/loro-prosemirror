@@ -139,10 +139,8 @@ export class Replica {
   /** How many times an untouched block was checked to have kept its container. */
   kept = 0;
   /**
-   * The block being moved. Loro cannot move a container in a list, so one
-   * block gets a new one: the moved block, or its neighbour when the two
-   * only changed places. And a block with the very content of the moved one
-   * may take its container: nobody can tell the two apart.
+   * The block being moved. Loro cannot move a container in a list, so it
+   * gets a new one; every other block keeps its own, its neighbours too.
    */
   private moving: Node | null = null;
 
@@ -233,7 +231,6 @@ export class Replica {
       before.set(block, had[index] ?? ""),
     );
     const has = this.containers();
-    let allowed = this.moving ? 1 : 0;
     const { doc } = this.view.state;
     doc.forEach((block, _offset, index) => {
       const was = before.get(block);
@@ -247,10 +244,8 @@ export class Replica {
         return;
       }
       if (has[index] !== was) {
-        if (this.moving?.eq(block) && block !== this.moving) {
-          return;
-        }
-        if (allowed-- > 0) {
+        // Loro cannot move a container: the moved block gets a new one.
+        if (block === this.moving) {
           return;
         }
         throw new Error(
@@ -317,21 +312,45 @@ export class Replica {
 
   /**
    * Move a top-level block, as the same node, to index `to` of the page
-   * without it.
+   * without it. `how` is the way the transaction says it: a step that
+   * deletes it then one that inserts it, the other way round, or one step
+   * that writes again the whole stretch between the two places.
    */
-  move(from: number, to: number): void {
+  move(
+    from: number,
+    to: number,
+    how: "delete first" | "insert first" | "one step" = "delete first",
+  ): void {
     const { doc } = this.state;
     const block = doc.child(from);
-    let pos = 0;
-    for (let i = 0; i < from; i++) {
-      pos += doc.child(i).nodeSize;
+    const at = (index: number, page: Node = doc): number => {
+      let pos = 0;
+      for (let i = 0; i < index; i++) {
+        pos += page.child(i).nodeSize;
+      }
+      return pos;
+    };
+    const tr = this.state.tr;
+    const start = at(from);
+    if (how === "delete first") {
+      tr.delete(start, start + block.nodeSize);
+      tr.insert(at(to, tr.doc), block);
+    } else if (how === "insert first") {
+      const target = to > from ? at(to + 1) : at(to);
+      tr.insert(target, block);
+      const shifted = to > from ? start : start + block.nodeSize;
+      tr.delete(shifted, shifted + block.nodeSize);
+    } else {
+      const low = Math.min(from, to);
+      const high = Math.max(from, to);
+      const stretch: Node[] = [];
+      for (let i = low; i <= high; i++) {
+        stretch.push(doc.child(i));
+      }
+      const order = stretch.filter((node) => node !== block);
+      order.splice(to - low, 0, block);
+      tr.replaceWith(at(low), at(high + 1), order);
     }
-    const tr = this.state.tr.delete(pos, pos + block.nodeSize);
-    let at = 0;
-    for (let i = 0; i < to; i++) {
-      at += tr.doc.child(i).nodeSize;
-    }
-    tr.insert(at, block);
     this.dispatchMoving(block, tr);
   }
 

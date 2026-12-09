@@ -78,6 +78,8 @@ export function updateLoroToPmState(
   mapping: LoroNodeMapping,
   editorState: EditorState,
   containerId?: ContainerID,
+  /** Blocks the change took from one place and put at another. */
+  moved: ReadonlySet<Node> = NOTHING_MOVED,
 ) {
   const node = editorState.doc;
   const map = containerId
@@ -91,7 +93,13 @@ export function updateLoroToPmState(
     map.set("nodeName", node.type.name);
   }
 
-  updateLoroMap(map, node, mapping, localChangeHint(editorState, mapping, map));
+  updateLoroMap(
+    map,
+    node,
+    mapping,
+    localChangeHint(editorState, mapping, map),
+    moved,
+  );
   if (isInit) {
     doc.commit({ origin: "sys:init" });
   } else {
@@ -104,6 +112,8 @@ export function updateLoroToPmState(
  * that holds the caret and the offset in it at which the change starts.
  */
 type LocalChangeHint = { parent: Node; offset: number };
+
+const NOTHING_MOVED: ReadonlySet<Node> = new Set();
 
 function localChangeHint(
   editorState: EditorState,
@@ -1080,6 +1090,7 @@ export function updateLoroMap(
   node: Node,
   mapping: LoroNodeMapping,
   hint: LocalChangeHint | null = null,
+  moved: ReadonlySet<Node> = NOTHING_MOVED,
 ) {
   const previous = mapping.get(obj.id);
   mapping.set(obj.id, node);
@@ -1111,7 +1122,7 @@ export function updateLoroMap(
   }
 
   updateLoroMapAttributes(obj, node, mapping);
-  updateLoroMapChildren(obj, node, mapping, hint, known);
+  updateLoroMapChildren(obj, node, mapping, hint, known, moved);
 }
 
 /**
@@ -1450,6 +1461,8 @@ export function updateLoroMapChildren(
   hint: LocalChangeHint | null = null,
   /** The node this container was last known to equal, if any. */
   previous?: Node,
+  /** Blocks the change moved: see `movedBlocks`. */
+  moved: ReadonlySet<Node> = NOTHING_MOVED,
 ): void {
   if (node.inlineContent) {
     updateInlineChildren(obj, node, mapping, hint);
@@ -1502,15 +1515,30 @@ export function updateLoroMapChildren(
     return Array.isArray(mapped) ? undefined : mapped;
   };
 
+  // The blocks of the node as it is now, by identity.
+  const present = new Set(
+    nodeChildren.filter((child): child is Node => !Array.isArray(child)),
+  );
+
   // Whether it has the content of this node. If so, the node takes its place
-  // in the mapping, with everything under it.
+  // in the mapping, with everything under it. Not when the node is a block
+  // the change moved, nor when the block that had this container is still on
+  // the page somewhere: a moved block keeps or loses its own container, and
+  // a block it passes keeps its own, even when both are empty paragraphs.
   const isEqual = (loroIndex: number, child: Node | Node[]): boolean => {
+    if (!Array.isArray(child) && moved.has(child)) {
+      return false;
+    }
     if (known != null && !known.child(loroIndex).eq(child as Node)) {
       return false;
     }
     const loroChild = loroChildren.get(loroIndex);
     if (loroChild == null || !isContainer(loroChild)) {
       return loroChild != null;
+    }
+    const was = nodeAt(loroIndex);
+    if (was != null && was !== child && present.has(was)) {
+      return false;
     }
     if (
       known == null &&
@@ -1522,7 +1550,7 @@ export function updateLoroMapChildren(
     if (Array.isArray(child)) {
       mapping.set(loroChild.id, child);
     } else {
-      updateLoroMap(loroChild as LoroNode, child, mapping, hint);
+      updateLoroMap(loroChild as LoroNode, child, mapping, hint, moved);
     }
     return true;
   };
@@ -1570,12 +1598,14 @@ export function updateLoroMapChildren(
   // neighbours are not written again with one another's text, which would
   // put what someone else is typing in one of them into the wrong block.
   // Loro cannot move a container in a list, so the moved block itself is
-  // deleted and created again.
+  // deleted and created again. Which block that is, the change says: a block
+  // it moved is given up before one it did not, so that when two neighbours
+  // change places it is the one that moved which is written again.
   const loroStop = loroChildLength - right;
   const nodeStop = nodeChildLength - right;
   const kept: [number, number][] =
     loroStop - left > 1 || nodeStop - left > 1
-      ? keptInOrder(left, loroStop, nodeStop, nodeChildren, nodeAt)
+      ? keptInOrder(left, loroStop, nodeStop, nodeChildren, nodeAt, moved)
       : [];
 
   // The children of what is left that do not keep their container: each is
@@ -1690,12 +1720,18 @@ export function updateLoroMapChildren(
       }
 
       if (updateLeft) {
-        updateLoroMap(leftLoro as LoroNode, leftNode, mapping, hint);
+        updateLoroMap(leftLoro as LoroNode, leftNode, mapping, hint, moved);
         offset += leftNode.nodeSize;
         loroLeft += 1;
         nodeLeft += 1;
       } else if (updateRight) {
-        updateLoroMap(rightLoro as LoroNode, rightNode as Node, mapping, hint);
+        updateLoroMap(
+          rightLoro as LoroNode,
+          rightNode as Node,
+          mapping,
+          hint,
+          moved,
+        );
         loroRight += 1;
         nodeRight += 1;
       } else if (
@@ -1704,7 +1740,7 @@ export function updateLoroMapChildren(
         keepsContainerOnRename(leftLoro, leftNode)
       ) {
         // The same block, turned into another type.
-        updateLoroMap(leftLoro as LoroNode, leftNode, mapping, hint);
+        updateLoroMap(leftLoro as LoroNode, leftNode, mapping, hint, moved);
         offset += leftNode.nodeSize;
         loroLeft += 1;
         nodeLeft += 1;
@@ -1776,6 +1812,9 @@ export function updateLoroMapChildren(
  * The children that a change left as they are but not where they were, as
  * pairs of [index in Loro, index in the node], both increasing: the longest
  * such series, so that as few containers as possible are created again.
+ * When the change moved some of them (`moved`, see `movedBlocks`), the
+ * series that keeps the most of the others, so that a moved block is the
+ * one created again rather than a neighbour it passed.
  */
 function keptInOrder(
   from: number,
@@ -1783,6 +1822,7 @@ function keptInOrder(
   nodeStop: number,
   nodeChildren: (Node | Node[])[],
   nodeAt: (loroIndex: number) => Node | undefined,
+  moved: ReadonlySet<Node>,
 ): [number, number][] {
   const loroIndexOf = new Map<Node, number>();
   for (let i = from; i < loroStop; i++) {
@@ -1794,7 +1834,7 @@ function keptInOrder(
   if (loroIndexOf.size === 0) {
     return [];
   }
-  // Longest increasing subsequence of the Loro indices, in node order.
+  // The children that are in both, in node order, with their Loro index.
   const pairs: [number, number][] = [];
   for (let k = from; k < nodeStop; k++) {
     const child = nodeChildren[k];
@@ -1803,6 +1843,17 @@ function keptInOrder(
       pairs.push([loroIndex, k]);
     }
   }
+  const anyMoved = pairs.some(([, k]) => moved.has(nodeChildren[k] as Node));
+  return anyMoved
+    ? heaviestInOrder(pairs, (k) =>
+        // One block the change did not move outweighs all those it did.
+        moved.has(nodeChildren[k] as Node) ? 1 : pairs.length + 1,
+      )
+    : longestInOrder(pairs);
+}
+
+/** The longest series of `pairs` whose first numbers increase. */
+function longestInOrder(pairs: [number, number][]): [number, number][] {
   const tails: number[] = [];
   const before: number[] = new Array(pairs.length).fill(-1);
   pairs.forEach(([loroIndex], at) => {
@@ -1825,6 +1876,59 @@ function keptInOrder(
     at >= 0;
     at = before[at]
   ) {
+    series.unshift(pairs[at]);
+  }
+  return series;
+}
+
+/**
+ * The series of `pairs` whose first numbers increase and whose weights, by
+ * second number, add up to the most.
+ */
+function heaviestInOrder(
+  pairs: [number, number][],
+  weightOf: (second: number) => number,
+): [number, number][] {
+  // Ranks of the first numbers, from 1, for a Fenwick tree of the best
+  // series ending at or below each rank.
+  const ranks = new Map<number, number>();
+  [...pairs]
+    .map(([first]) => first)
+    .sort((x, y) => x - y)
+    .forEach((first, i) => ranks.set(first, i + 1));
+  const size = pairs.length;
+  const bestWeight: number[] = new Array(size + 1).fill(0);
+  const bestAt: number[] = new Array(size + 1).fill(-1);
+  const total: number[] = new Array(size).fill(0);
+  const before: number[] = new Array(size).fill(-1);
+  pairs.forEach(([first, second], at) => {
+    const rank = ranks.get(first) ?? 1;
+    // The best series that ends below this rank.
+    let weight = 0;
+    let from = -1;
+    for (let i = rank - 1; i > 0; i -= i & -i) {
+      if (bestWeight[i] > weight) {
+        weight = bestWeight[i];
+        from = bestAt[i];
+      }
+    }
+    total[at] = weight + weightOf(second);
+    before[at] = from;
+    for (let i = rank; i <= size; i += i & -i) {
+      if (total[at] > bestWeight[i]) {
+        bestWeight[i] = total[at];
+        bestAt[i] = at;
+      }
+    }
+  });
+  let end = -1;
+  for (let at = 0; at < size; at++) {
+    if (end < 0 || total[at] > total[end]) {
+      end = at;
+    }
+  }
+  const series: [number, number][] = [];
+  for (let at = end; at >= 0; at = before[at]) {
     series.unshift(pairs[at]);
   }
   return series;
