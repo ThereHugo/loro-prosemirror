@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>loro-prosemirror: one person's editor</title>
+    <style>
+      body {
+        font:
+          16px/1.5 system-ui,
+          sans-serif;
+        margin: 24px;
+      }
+      .ProseMirror {
+        white-space: pre-wrap;
+        outline: 1px solid #ccc;
+        padding: 8px 16px;
+        min-height: 200px;
+      }
+      .ProseMirror-loro-cursor {
+        border-left: 2px solid;
+        margin-left: -1px;
+        margin-right: -1px;
+        position: relative;
+        pointer-events: none;
+      }
+      .ProseMirror-loro-cursor > div {
+        position: absolute;
+        top: -1.2em;
+        left: -2px;
+        font-size: 11px;
+        line-height: 1.2;
+        padding: 0 3px;
+        color: white;
+        white-space: nowrap;
+        user-select: none;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="editor"></div>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
