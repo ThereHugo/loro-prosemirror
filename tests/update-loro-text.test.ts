@@ -3,6 +3,7 @@ import { describe, expect, test } from "vitest";
 import { LoroDoc, type VersionVector } from "loro-crdt";
 
 import {
+  ChildList,
   createLoroText,
   updateLoroText,
   type LoroNodeMapping,
@@ -30,7 +31,12 @@ function setup(expand: "after" | "none" = "after") {
     schema.text("hello "),
     schema.text("bold", [schema.mark("bold")]),
   ];
-  const text = createLoroText(doc.getList("children"), null, nodes, mapping);
+  const text = createLoroText(
+    new ChildList(doc.getList("children"), mapping),
+    null,
+    nodes,
+    mapping,
+  );
   doc.commit();
   return { doc, text };
 }

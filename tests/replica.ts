@@ -185,13 +185,24 @@ export class Replica {
     return this.view.state;
   }
 
-  /** The Loro container behind each block of the page, in order. */
+  /**
+   * The Loro container behind each block of the page, in order. A block of a
+   * type this editor's schema does not have is not on its page.
+   */
   containers(): string[] {
     const list: unknown = this.doc.getMap("doc").get("children");
     if (!(list instanceof LoroList)) {
       return [];
     }
-    return list.toArray().map((child) => (isContainer(child) ? child.id : ""));
+    const { nodes } = this.state.schema;
+    return list
+      .toArray()
+      .filter(
+        (child) =>
+          !(child instanceof LoroMap) ||
+          nodes[child.get("nodeName") as string] != null,
+      )
+      .map((child) => (isContainer(child) ? child.id : ""));
   }
 
   /**
