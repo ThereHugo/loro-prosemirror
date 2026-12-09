@@ -16,8 +16,20 @@ type CursorEphemeralPayload = {
 
 type CursorEphemeralStateMap = Record<string, CursorEphemeralPayload>;
 
+/**
+ * loro-crdt's ephemeral store orders the states of a peer by the millisecond
+ * they were set in, and of two set in the same one a receiver keeps the
+ * first. So this store sets at most one state per millisecond, and the latest
+ * that was asked for when one had to wait. Every editor on the store shares
+ * that turn, and so does the empty state an editor leaves when it is
+ * destroyed.
+ */
 export class CursorEphemeralStore extends EphemeralStore<CursorEphemeralStateMap> {
   private peer: PeerID;
+  private wroteAt = 0;
+  /** The state that waits for the next millisecond. */
+  private waiting?: CursorPresenceState;
+  private destroyed = false;
 
   constructor(peer: PeerID, timeout?: number) {
     super(timeout);
@@ -25,19 +37,57 @@ export class CursorEphemeralStore extends EphemeralStore<CursorEphemeralStateMap
   }
 
   setLocal(state: CursorPresenceState) {
-    if (!state.anchor && !state.focus && !state.user) {
-      this.delete(this.peer);
+    if (this.waiting == null && Date.now() > this.wroteAt) {
+      this.write(state);
       return;
     }
-
-    this.set(this.peer, {
-      anchor: state.anchor?.encode() ?? null,
-      focus: state.focus?.encode() ?? null,
-      user: state.user ?? null,
-    });
+    if (this.waiting == null) {
+      setTimeout(this.writeWaiting, 1);
+    }
+    this.waiting = state;
   }
 
+  private writeWaiting = () => {
+    if (Date.now() <= this.wroteAt) {
+      setTimeout(this.writeWaiting, 1);
+      return;
+    }
+    const state = this.waiting!;
+    this.waiting = undefined;
+    this.write(state);
+  };
+
+  destroy() {
+    this.destroyed = true;
+    super.destroy();
+  }
+
+  private write(state: CursorPresenceState) {
+    // A store that was destroyed sets nothing more, and takes away the state
+    // it has: an editor that lives on, or one destroyed a moment before,
+    // would otherwise leave others with a cursor that nothing will remove.
+    if (this.destroyed && this.get(this.peer) == null) {
+      // Nothing to take away: an editor that lives on asks at each update.
+      return;
+    }
+    if (this.destroyed || (!state.anchor && !state.focus && !state.user)) {
+      this.delete(this.peer);
+    } else {
+      this.set(this.peer, {
+        anchor: state.anchor?.encode() ?? null,
+        focus: state.focus?.encode() ?? null,
+        user: state.user ?? null,
+      });
+    }
+    // Read after the write: the store may have taken a later millisecond.
+    this.wroteAt = Date.now();
+  }
+
+  /** The local state, or the one that is waiting to be set. */
   getLocal(): CursorPresenceState | undefined {
+    if (this.waiting != null) {
+      return this.waiting;
+    }
     const state = this.get(this.peer);
     if (!state) {
       return undefined;

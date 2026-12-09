@@ -25,6 +25,14 @@ import { p, schema } from "./replica";
 const TEXT = "one quick brown fox";
 const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
 
+/** Returns at the start of a millisecond, so that what follows fits in it. */
+function startOfMillisecond() {
+  const now = Date.now();
+  while (Date.now() === now) {
+    // Spin.
+  }
+}
+
 type PluginView = {
   update?: (view: EditorView, prev: EditorState) => void;
   destroy?: () => void;
@@ -129,7 +137,117 @@ async function editor(shared?: Shared, focused = true) {
   };
 }
 
+// A selection that changes twice with no pause is what an undo does, and it
+// does not always fall within one millisecond: each case runs several times.
+const TIMES = 20;
+
+/**
+ * An editor whose caret others see at 4 does `act` within one millisecond.
+ * Others then see its caret at `expected`, or none when that is null.
+ */
+async function inOneMillisecond(
+  expected: number | null,
+  act: (a: Awaited<ReturnType<typeof editor>>) => void,
+) {
+  for (let i = 0; i < TIMES; i++) {
+    const a = await editor();
+    a.caretAt(4);
+    await wait(5);
+    startOfMillisecond();
+    act(a);
+    await wait(5);
+    expect(a.seenByOthers()).toBe(expected);
+  }
+}
+
+describe("cursor states set with no pause between them", () => {
+  test("two caret moves: others end with the second", async () => {
+    await inOneMillisecond(15, (a) => {
+      a.caretAt(10);
+      a.caretAt(15);
+    });
+  });
+
+  // What this needs besides the rule is that the plugin compares a new
+  // selection with the state that waits, not with the one that was set:
+  // otherwise it sets nothing for the third move, and the second goes out
+  // after the first.
+  test("a caret move, then the caret back where it was: others end there", async () => {
+    await inOneMillisecond(10, (a) => {
+      a.caretAt(10);
+      a.caretAt(15);
+      a.caretAt(10);
+    });
+  });
+
+  test("a caret move, then the editor loses focus: others see no cursor", async () => {
+    await inOneMillisecond(null, (a) => {
+      a.caretAt(10);
+      a.blur();
+    });
+  });
+});
+
 describe("an editor that is destroyed", () => {
+  test("some time after its last caret move: others see no cursor", async () => {
+    const a = await editor();
+    a.caretAt(4);
+    await wait(5);
+    a.caretAt(10);
+    await wait(5);
+    a.destroy();
+    await wait(5);
+    expect(a.seenByOthers()).toBe(null);
+  });
+
+  test("right after a caret move: others see no cursor", async () => {
+    await inOneMillisecond(null, (a) => {
+      a.caretAt(10);
+      a.destroy();
+    });
+  });
+
+  test("right after a caret move and a loss of focus: others see no cursor", async () => {
+    await inOneMillisecond(null, (a) => {
+      a.caretAt(10);
+      a.blur();
+      a.destroy();
+    });
+  });
+
+  // An application that takes an editor down and puts a new one up gives
+  // both the same store.
+  test("right before a second editor on the same store takes the focus: others see its caret", async () => {
+    for (let i = 0; i < TIMES; i++) {
+      const a = await editor();
+      const b = await editor(a.shared, false);
+      a.caretAt(4);
+      b.caretAt(10);
+      await wait(5);
+      startOfMillisecond();
+      a.destroy();
+      b.focus();
+      await wait(5);
+      expect(b.seenByOthers()).toBe(10);
+    }
+  });
+
+  test("right after a caret move, and before a second editor on the same store takes the focus: others see its caret", async () => {
+    for (let i = 0; i < TIMES; i++) {
+      const a = await editor();
+      const b = await editor(a.shared, false);
+      a.caretAt(4);
+      b.caretAt(10);
+      await wait(5);
+      startOfMillisecond();
+      a.caretAt(15);
+      a.destroy();
+      b.focus();
+      await wait(5);
+      expect(b.seenByOthers()).toBe(10);
+    }
+  });
+
   test("without the focus, while a second editor on the same store has it: others still see that one's caret", async () => {
     const a = await editor();
     const b = await editor(a.shared, false);
@@ -151,5 +269,70 @@ describe("an editor without the focus", () => {
     b.caretAt(3);
     await wait(5);
     expect(a.seenByOthers()).toBe(10);
+  });
+});
+
+// A store that was destroyed takes its state away and sets nothing more.
+describe("a store that is destroyed", () => {
+  test("while a caret move waits for its millisecond: others see no cursor, and its timer stays stopped", async () => {
+    for (let i = 0; i < TIMES; i++) {
+      const a = await editor();
+      a.caretAt(4);
+      await wait(5);
+      startOfMillisecond();
+      a.caretAt(10);
+      a.caretAt(15);
+      a.shared.store.destroy();
+      await wait(5);
+      expect(a.seenByOthers()).toBe(null);
+      // The interval loro-crdt 1.20.0 runs while a store holds a state. Its
+      // 1.10.2 does not clear the field on `destroy`.
+      expect(
+        (a.shared.store as unknown as { timer?: unknown }).timer,
+      ).toBeUndefined();
+    }
+  });
+
+  test("right after its editor: others see no cursor", async () => {
+    await inOneMillisecond(null, (a) => {
+      a.caretAt(10);
+      a.destroy();
+      a.shared.store.destroy();
+    });
+  });
+
+  test("right after one of its editors, as a second one takes the focus: others see no cursor", async () => {
+    for (let i = 0; i < TIMES; i++) {
+      const a = await editor();
+      const b = await editor(a.shared, false);
+      a.caretAt(4);
+      b.caretAt(10);
+      await wait(5);
+      startOfMillisecond();
+      a.caretAt(15);
+      a.destroy();
+      b.focus();
+      a.shared.store.destroy();
+      await wait(5);
+      expect(b.seenByOthers()).toBe(null);
+    }
+  });
+
+  test("before its editor: the cursor is taken away at the next caret move, and nothing is sent after", async () => {
+    const a = await editor();
+    a.caretAt(4);
+    await wait(5);
+    a.shared.store.destroy();
+    await wait(5);
+    expect(a.seenByOthers()).toBe(4);
+    a.caretAt(10);
+    await wait(5);
+    expect(a.seenByOthers()).toBe(null);
+    const sent = a.shared.sent.length;
+    a.caretAt(12);
+    a.touch();
+    a.touch();
+    await wait(5);
+    expect(a.shared.sent.length).toBe(sent);
   });
 });
