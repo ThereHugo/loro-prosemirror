@@ -1,0 +1,392 @@
+// Several people on one document, in one process and without a browser: each
+// replica is a LoroDoc and an editor state under the real plugins, and the
+// test decides who receives what and when.
+import {
+  isContainer,
+  LoroDoc,
+  LoroList,
+  LoroMap,
+  LoroText,
+  UndoManager,
+} from "loro-crdt";
+import { Schema, type Node } from "prosemirror-model";
+import {
+  EditorState,
+  TextSelection,
+  type Transaction,
+} from "prosemirror-state";
+import type { EditorView } from "prosemirror-view";
+import { expect, vi } from "vitest";
+
+import {
+  createNodeFromLoroObj,
+  LoroSyncPlugin,
+  loroSyncPluginKey,
+  LoroUndoPlugin,
+  redo,
+  undo,
+  updateLoroToPmState,
+  type LoroDocType,
+  type LoroNode,
+} from "../src";
+
+export const schema = new Schema({
+  nodes: {
+    doc: { content: "block+" },
+    paragraph: { group: "block", content: "inline*" },
+    heading: {
+      group: "block",
+      content: "inline*",
+      attrs: { level: { default: 1 } },
+    },
+    callout: {
+      group: "block",
+      content: "inline*",
+      attrs: { tone: { default: "note" } },
+    },
+    codeBlock: { group: "block", content: "text*", marks: "", code: true },
+    bulletList: { group: "block", content: "listItem+" },
+    listItem: { content: "paragraph block*" },
+    mention: {
+      group: "inline",
+      inline: true,
+      atom: true,
+      attrs: { name: { default: "" } },
+    },
+    text: { group: "inline" },
+  },
+  marks: {
+    bold: {},
+    italic: {},
+  },
+});
+
+export const p = (text: string): Node =>
+  schema.node("paragraph", null, text ? [schema.text(text)] : []);
+
+/** A small seeded generator, so that a failing run can be replayed. */
+export const random = (seed: number) => {
+  let state = seed >>> 0;
+  const next = () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  return { next, below: (n: number) => Math.floor(next() * n) };
+};
+export type Random = ReturnType<typeof random>;
+
+/**
+ * The document every replica starts from: one empty paragraph, written once.
+ * Two replicas that each wrote their own first content would each create the
+ * list of children of the root, and one of the two lists would win.
+ */
+const base = (() => {
+  let bytes: Uint8Array | null = null;
+  return (): Uint8Array => {
+    if (bytes == null) {
+      const doc = new LoroDoc() as LoroDocType;
+      doc.setPeerId(1n);
+      updateLoroToPmState(doc, new Map(), EditorState.create({ schema }));
+      bytes = doc.export({ mode: "snapshot" });
+    }
+    return bytes;
+  };
+})();
+
+type TestView = {
+  state: EditorState;
+  isDestroyed: boolean;
+  dispatch(transaction: Transaction): void;
+};
+
+export class Replica {
+  readonly name: string;
+  readonly doc: LoroDocType;
+  readonly view: TestView;
+  /** Local updates not yet delivered, per receiver. */
+  readonly outbox = new Map<Replica, Uint8Array[]>();
+  /** How many times an untouched block was checked to have kept its container. */
+  kept = 0;
+  /**
+   * The block being moved. Loro cannot move a container in a list, so one
+   * block gets a new one: the moved block, or its neighbour when the two
+   * only changed places. And a block with the very content of the moved one
+   * may take its container: nobody can tell the two apart.
+   */
+  private moving: Node | null = null;
+
+  /**
+   * `peer` is the Loro peer id. Loro orders what two people insert at one
+   * place by it, so a run only replays when it is fixed. Not 1: that is the
+   * peer that wrote the first paragraph. Timers must be faked (`vi`).
+   */
+  constructor(name: string, peer: bigint) {
+    this.name = name;
+    this.doc = new LoroDoc() as LoroDocType;
+    this.doc.setPeerId(peer);
+    this.doc.import(base());
+    const sync = LoroSyncPlugin({ doc: this.doc });
+    const history = LoroUndoPlugin({
+      doc: this.doc,
+      // Every change is its own step, whatever the clock says.
+      undoManager: new UndoManager(this.doc, { mergeInterval: 0 }),
+    });
+    const replica = this;
+    this.view = {
+      state: EditorState.create({ schema, plugins: [sync, history] }),
+      isDestroyed: false,
+      dispatch(tr: Transaction) {
+        replica.apply(tr);
+      },
+    };
+    sync.spec.view!(this.view as unknown as EditorView);
+    history.spec.view!(this.view as unknown as EditorView);
+    // The sync plugin loads the document from a timer.
+    vi.runOnlyPendingTimers();
+    this.doc.subscribeLocalUpdates((update) => {
+      for (const queue of this.outbox.values()) {
+        queue.push(update);
+      }
+    });
+  }
+
+  get state(): EditorState {
+    return this.view.state;
+  }
+
+  /** The Loro container behind each block of the page, in order. */
+  containers(): string[] {
+    const list: unknown = this.doc.getMap("doc").get("children");
+    if (!(list instanceof LoroList)) {
+      return [];
+    }
+    return list.toArray().map((child) => (isContainer(child) ? child.id : ""));
+  }
+
+  /**
+   * What an editor view does with a transaction. Then: a block that a local
+   * change did not touch is still backed by the container it had. Equal
+   * editors and equal documents do not show this; where someone else's typing
+   * lands depends on it.
+   */
+  private apply(tr: Transaction): void {
+    const previous = this.view.state;
+    const local =
+      tr.docChanged &&
+      tr.getMeta(loroSyncPluginKey) == null &&
+      tr.getMeta("addToHistory") !== false;
+    const had = local ? this.containers() : [];
+    this.view.state = previous.applyTransaction(tr).state;
+    if (!local) {
+      return;
+    }
+    const before = new Map<Node, string>();
+    previous.doc.forEach((block, _offset, index) =>
+      before.set(block, had[index] ?? ""),
+    );
+    const has = this.containers();
+    let allowed = this.moving ? 1 : 0;
+    this.view.state.doc.forEach((block, _offset, index) => {
+      const was = before.get(block);
+      if (was === undefined) {
+        return;
+      }
+      if (has[index] !== was) {
+        if (this.moving?.eq(block) && block !== this.moving) {
+          return;
+        }
+        if (allowed-- > 0) {
+          return;
+        }
+        throw new Error(
+          `${this.name}: block ${index} ("${block.textContent}") was not touched but its container changed`,
+        );
+      }
+      this.kept++;
+    });
+  }
+
+  dispatch(tr: Transaction): void {
+    this.view.dispatch(tr);
+  }
+
+  get text(): string {
+    return this.state.doc.textBetween(0, this.state.doc.content.size, "\n");
+  }
+
+  /** Every position a caret can take inside a block. */
+  carets(): number[] {
+    const out: number[] = [];
+    this.state.doc.descendants((node, pos) => {
+      if (!node.isTextblock) {
+        return true;
+      }
+      let offset = 0;
+      out.push(pos + 1);
+      node.forEach((child) => {
+        if (child.isText) {
+          const text = child.text ?? "";
+          for (let i = 1; i <= text.length; i++) {
+            // Not inside a surrogate pair.
+            const code = text.charCodeAt(i);
+            if (!(code >= 0xdc00 && code <= 0xdfff)) {
+              out.push(pos + 1 + offset + i);
+            }
+          }
+        } else {
+          out.push(pos + 1 + offset + child.nodeSize);
+        }
+        offset += child.nodeSize;
+      });
+      return false;
+    });
+    return out;
+  }
+
+  caretAt(pos: number): void {
+    this.dispatch(
+      this.state.tr.setSelection(TextSelection.create(this.state.doc, pos)),
+    );
+  }
+
+  type(text: string): void {
+    this.dispatch(this.state.tr.insertText(text));
+  }
+
+  /** Replace the whole page. */
+  fill(...blocks: Node[]): void {
+    this.dispatch(
+      this.state.tr.replaceWith(0, this.state.doc.content.size, blocks),
+    );
+  }
+
+  /**
+   * Move a top-level block, as the same node, to index `to` of the page
+   * without it.
+   */
+  move(from: number, to: number): void {
+    const { doc } = this.state;
+    const block = doc.child(from);
+    let pos = 0;
+    for (let i = 0; i < from; i++) {
+      pos += doc.child(i).nodeSize;
+    }
+    const tr = this.state.tr.delete(pos, pos + block.nodeSize);
+    let at = 0;
+    for (let i = 0; i < to; i++) {
+      at += tr.doc.child(i).nodeSize;
+    }
+    tr.insert(at, block);
+    this.moving = block;
+    try {
+      this.dispatch(tr);
+    } finally {
+      this.moving = null;
+    }
+  }
+
+  /** Whether there was something to undo. */
+  undo(): boolean {
+    const done = undo(this.state, (tr) => this.dispatch(tr));
+    // The undo plugin restores the selection, and lets go of the editor, from
+    // timers.
+    vi.runAllTimers();
+    return done;
+  }
+
+  redo(): boolean {
+    const done = redo(this.state, (tr) => this.dispatch(tr));
+    vi.runAllTimers();
+    return done;
+  }
+
+  /** Deliver up to `count` waiting updates from another replica. */
+  receive(from: Replica, count: number): void {
+    const queue = from.outbox.get(this) ?? [];
+    const batch = queue.splice(0, count);
+    if (batch.length > 0) {
+      this.doc.importBatch(batch);
+      // loro-prosemirror 0.4.4 puts the selection back from a timer. Run it,
+      // so that the same tests can be run against it.
+      vi.runAllTimers();
+    }
+  }
+
+  /** The editor shows exactly what its Loro document describes. */
+  check(where: string): void {
+    this.state.doc.check();
+    const fresh = createNodeFromLoroObj(
+      schema,
+      this.doc.getMap("doc") as LoroNode,
+      new Map(),
+    );
+    expect(
+      fresh?.toJSON(),
+      `${this.name} ${where}: editor differs from its Loro document`,
+    ).toEqual(this.state.doc.toJSON());
+  }
+
+  /** The children of each block in Loro: the text of a LoroText, "@" for a node. */
+  inside(): string[][] {
+    const list = this.doc.getMap("doc").get("children") as LoroList;
+    return list.toArray().map((block) => {
+      const children =
+        block instanceof LoroMap ? block.get("children") : undefined;
+      return children instanceof LoroList
+        ? children
+            .toArray()
+            .map((child) =>
+              child instanceof LoroText ? child.toString() : "@",
+            )
+        : [];
+    });
+  }
+
+  /** How many LoroTexts and nodes back each block. */
+  texts(): number[] {
+    return this.inside().map((children) => children.length);
+  }
+}
+
+/** Peer ids for one run: fixed by the seed, in an order that changes with it. */
+export const team = (names: string[], seed: number): Replica[] =>
+  names.map(
+    (name, i) =>
+      new Replica(
+        name,
+        BigInt(seed) * 8n + BigInt(2 + ((i + seed) % names.length)),
+      ),
+  );
+
+export const connect = (replicas: Replica[]): void => {
+  for (const a of replicas) {
+    for (const b of replicas) {
+      if (a !== b) {
+        a.outbox.set(b, []);
+      }
+    }
+  }
+};
+
+export const settle = (replicas: Replica[]): void => {
+  for (let round = 0; round < 4; round++) {
+    for (const to of replicas) {
+      for (const from of replicas) {
+        if (to !== from) {
+          to.receive(from, 1e9);
+        }
+      }
+    }
+  }
+};
+
+/** Two connected people. */
+export const pair = (): [Replica, Replica] => {
+  const a = new Replica("a", 11n);
+  const b = new Replica("b", 12n);
+  connect([a, b]);
+  return [a, b];
+};
