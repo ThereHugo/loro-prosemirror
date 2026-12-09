@@ -1206,7 +1206,11 @@ describe("content this schema cannot show", () => {
         settle([a, b]);
         return [a, b];
       };
-      const runs = (replica: Replica) => replica.state.doc.child(0).toJSON();
+      /** The first block, without its attributes. */
+      const runs = (replica: Replica) => {
+        const { attrs: _, ...block } = replica.state.doc.child(0).toJSON();
+        return block;
+      };
 
       it("shows the text under a mark it does not have, and keeps both when it types in the block", () => {
         const errors = quiet();
@@ -1462,6 +1466,73 @@ describe("content this schema cannot show", () => {
         expect(a.state.selection.head).toBe(2);
         expect(errors).not.toHaveBeenCalled();
         errors.mockRestore();
+      });
+    });
+
+    describe(`an attribute (${order})`, () => {
+      /** "one" and the heading "two", each given an id by b. */
+      const named = (): [Replica, Replica] => {
+        const [a, b] = versions(ia, ib);
+        a.fill(
+          p("one"),
+          schema.node("heading", { level: 1 }, [schema.text("two")]),
+        );
+        settle([a, b]);
+        b.dispatch(
+          b.state.tr
+            .setNodeAttribute(0, "id", "first")
+            .setNodeAttribute(5, "id", "second"),
+        );
+        settle([a, b]);
+        return [a, b];
+      };
+      const blocks = (replica: Replica) =>
+        replica.state.doc
+          .toJSON()
+          .content.map((block: { type: string; attrs?: object }) => ({
+            type: block.type,
+            attrs: block.attrs,
+          }));
+
+      it("keeps an attribute it does not have when it types in the block", () => {
+        const [a, b] = named();
+        a.caretAt(1 + 3);
+        a.type("!");
+        a.caretAt(6 + 3 + 1);
+        a.type("?");
+        agree(a, b, "after a typed");
+        expect(b.text).toBe("one!\ntwo?");
+        expect(blocks(b)).toEqual([
+          { type: "paragraph", attrs: { id: "first" } },
+          { type: "heading", attrs: { level: 1, id: "second" } },
+        ]);
+      });
+
+      it("changes an attribute it has, and keeps the one it does not", () => {
+        const [a, b] = named();
+        a.dispatch(a.state.tr.setNodeAttribute(5, "level", 2));
+        agree(a, b, "after a changed the level");
+        expect(blocks(a)[1]).toEqual({ type: "heading", attrs: { level: 2 } });
+        expect(blocks(b)[1]).toEqual({
+          type: "heading",
+          attrs: { level: 2, id: "second" },
+        });
+      });
+
+      it("keeps it when it turns the heading into a paragraph, and when it undoes that", () => {
+        const [a, b] = named();
+        a.dispatch(a.state.tr.setBlockType(6, 6, schema.nodes.paragraph));
+        agree(a, b, "after a made it a paragraph");
+        expect(blocks(b)).toEqual([
+          { type: "paragraph", attrs: { id: "first" } },
+          { type: "paragraph", attrs: { id: "second" } },
+        ]);
+        expect(a.undo()).toBe(true);
+        agree(a, b, "after a undid");
+        expect(blocks(b)).toEqual([
+          { type: "paragraph", attrs: { id: "first" } },
+          { type: "heading", attrs: { level: 1, id: "second" } },
+        ]);
       });
     });
   }
@@ -1834,8 +1905,8 @@ describe("known limits", () => {
     expect(a.texts()).toEqual([6]);
   });
 
-  // Each type writes its own attributes; the other's stay in the container
-  // until the block is next changed by someone.
+  // Each type writes its own attributes; the other's stay in the container,
+  // also when the block is next changed by someone.
   it("leaves the attributes of both types in Loro when two people change the type of a block at the same moment", () => {
     const [a, b] = pair();
     a.fill(p("hello"));
@@ -1856,9 +1927,11 @@ describe("known limits", () => {
       attributes: { tone: "tip", level: 2 },
       children: ["hello"],
     });
+    // Nor does an edit in the block remove `level`: a newer version of the
+    // app may give callouts a level, and this one cannot tell.
     a.caretAt(1);
     a.type("!");
-    expect(stored().attributes).toEqual({ tone: "tip" });
+    expect(stored().attributes).toEqual({ tone: "tip", level: 2 });
   });
 
   it("doubles the end of a block when both press Enter in its middle at the same moment", () => {

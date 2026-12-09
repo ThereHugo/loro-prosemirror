@@ -806,7 +806,7 @@ function eqLoroObjNode(
     const normalizedContent = normalizeNodeContent(node);
     return (
       loroChildren.length === normalizedContent.length &&
-      eqAttrs(getLoroMapAttributes(obj).toJSON(), node.attrs) &&
+      eqAttrs(storedAttrs(obj, node), node.attrs) &&
       normalizedContent.every((childNode, i) => {
         const loroChild = loroChildren[i];
         if (!("texts" in loroChild)) {
@@ -886,6 +886,17 @@ function eqLoroTextsNodes(texts: LoroText[], nodes: Node[]): boolean {
     offset += text.length;
   }
   return true;
+}
+
+/**
+ * The attributes of `node` as its Loro node stores them. Another version of
+ * the app may have written more, which this one does not see.
+ */
+function storedAttrs(obj: LoroMap, node: Node): Attrs {
+  const attrs = getLoroMapAttributes(obj);
+  return Object.fromEntries(
+    Object.keys(node.attrs).map((key) => [key, attrs.get(key) ?? null]),
+  );
 }
 
 function eqAttrs(attrs1: Attrs, attrs2: Attrs) {
@@ -1087,7 +1098,15 @@ export function updateLoroMap(
   if (!eqNodeName(obj, node)) {
     // The container stays, with its children, when the type of a block
     // changes, so that what someone else is typing in it at the same moment
-    // is kept. See `keepsContainerOnRename` for when this is done.
+    // is kept. See `keepsContainerOnRename` for when this is done. The
+    // attributes of the old type that the new one does not have go.
+    const attrs = getLoroMapAttributes(obj);
+    const from = storedNodeType(obj, node.type.schema);
+    for (const key of Object.keys(from?.spec.attrs ?? {})) {
+      if (!(key in node.attrs)) {
+        attrs.delete(key);
+      }
+    }
     obj.set(NODE_NAME_KEY, node.type.name);
   }
 
@@ -1124,16 +1143,19 @@ export function getLoroMapAttributes(
   return obj.getOrCreateContainer(ATTRIBUTES_KEY, new LoroMap());
 }
 
+/**
+ * Writes the attributes of `node` to its Loro node. Only the attributes the
+ * schema has for its type are written: another version of the app may have
+ * more, kept in Loro, and this one does not see them.
+ */
 export function updateLoroMapAttributes(
   obj: LoroMap,
   node: Node,
   _mapping: LoroNodeMapping,
 ): void {
   const attrs = getLoroMapAttributes(obj);
-  const keys = new Set(attrs.keys());
 
-  const pAttrs = node.attrs;
-  for (const [key, value] of Object.entries(pAttrs)) {
+  for (const [key, value] of Object.entries(node.attrs)) {
     if (value !== null) {
       if (!equalityDeep(attrs.get(key), value)) {
         attrs.set(key, value);
@@ -1141,12 +1163,6 @@ export function updateLoroMapAttributes(
     } else {
       attrs.delete(key);
     }
-    keys.delete(key);
-  }
-
-  // remove all keys that are no longer in pAttrs
-  for (const key of keys) {
-    attrs.delete(key);
   }
 }
 

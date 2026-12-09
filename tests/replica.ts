@@ -9,7 +9,7 @@ import {
   LoroText,
   UndoManager,
 } from "loro-crdt";
-import { Schema, type Node } from "prosemirror-model";
+import { Schema, type Node, type NodeSpec } from "prosemirror-model";
 import {
   EditorState,
   TextSelection,
@@ -63,11 +63,17 @@ export const schema = new Schema({
 
 /**
  * The schema of a newer version of the app: one more block type, one more
- * inline node and one more mark. Someone on the version above edits the same
- * document without them.
+ * inline node, one more mark, and an `id` on paragraphs and headings. Someone
+ * on the version above edits the same document without them.
  */
+const withId = (name: string): NodeSpec => {
+  const spec = schema.spec.nodes.get(name)!;
+  return { ...spec, attrs: { ...spec.attrs, id: { default: null } } };
+};
 export const newer: Schema = new Schema({
   nodes: schema.spec.nodes
+    .update("paragraph", withId("paragraph"))
+    .update("heading", withId("heading"))
     .addBefore("text", "quote", { group: "block", content: "inline*" })
     .addBefore("text", "tag", {
       group: "inline",
