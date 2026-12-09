@@ -237,8 +237,20 @@ export function syncCursorsToPmSelection(
   }
 
   const { doc, mapping } = state;
-  const anchorPos = cursorToAbsolutePosition(anchor, doc, mapping)[0];
-  const focusPos = focus && cursorToAbsolutePosition(focus, doc, mapping)[0];
+  const anchorPos = cursorToAbsolutePosition(
+    anchor,
+    doc as LoroDocType,
+    mapping,
+    state.containerId,
+  )[0];
+  const focusPos =
+    focus &&
+    cursorToAbsolutePosition(
+      focus,
+      doc as LoroDocType,
+      mapping,
+      state.containerId,
+    )[0];
   if (anchorPos == null) {
     return;
   }
