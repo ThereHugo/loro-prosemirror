@@ -1,7 +1,6 @@
 import {
   type ContainerID,
   Cursor,
-  isContainer,
   LoroList,
   LoroMap,
   LoroText,
@@ -17,6 +16,7 @@ import {
 
 import {
   CHILDREN_KEY,
+  ChildList,
   type LoroDocType,
   type LoroNodeMapping,
   ROOT_DOC_KEY,
@@ -436,10 +436,12 @@ function childContainer(
 ): ContainerID | undefined {
   const child = parent.child(index);
   const list = childrenOf(doc.getContainerById(parentId));
+  // The children the editor shows: without those this schema cannot show.
+  const shown = list != null ? new ChildList(list, mapping) : null;
   // Usually each child of a block has the container at the same index.
-  if (list != null && parent.childCount === list.length) {
-    const item = list.get(index);
-    if (isContainer(item) && mapping.get(item.id) === child) {
+  if (shown != null && parent.childCount === shown.length) {
+    const item = shown.get(index);
+    if (item != null && mapping.get(item.id) === child) {
       return item.id;
     }
   }
@@ -463,8 +465,8 @@ function childContainer(
   }
   // A node at several places: the containers of this parent that hold it are
   // its places, in order.
-  for (const item of list?.toArray() ?? []) {
-    if (isContainer(item) && mapping.get(item.id) === child && before-- === 0) {
+  for (const item of shown?.toArray() ?? []) {
+    if (mapping.get(item.id) === child && before-- === 0) {
       return item.id;
     }
   }
@@ -489,9 +491,13 @@ function cursorInChildren(
   mapping: LoroNodeMapping,
   bindTo: "before" | "after",
 ): Cursor | undefined {
+  // The children the editor shows: those it does not show take no room.
+  const shown = new ChildList(children, mapping);
   if (!nodeParent.inlineContent) {
     // Between two blocks.
-    return children.getCursor(Math.min(pos.index(), children.length));
+    return children.getCursor(
+      shown.indexInList(Math.min(pos.index(), shown.length)),
+    );
   }
 
   // A block can hold more than one LoroText: text around an inline node, or
@@ -499,12 +505,12 @@ function cursorInChildren(
   // Right after an inline node, the caret is bound to the node, on its right
   // side: what someone else types there lands after the caret.
   const afterNode = (i: number): Cursor | undefined =>
-    bindTo === "before" && i > 0 && !(children.get(i - 1) instanceof LoroText)
-      ? children.getCursor(i - 1, 1)
+    bindTo === "before" && i > 0 && !(shown.get(i - 1) instanceof LoroText)
+      ? children.getCursor(shown.indexInList(i - 1), 1)
       : undefined;
   let consumed = 0;
-  for (let i = 0; i < children.length; i++) {
-    const child = children.get(i);
+  for (let i = 0; i < shown.length; i++) {
+    const child = shown.get(i)!;
     if (child instanceof LoroText) {
       const inside = pos.parentOffset - consumed;
       if (inside <= child.length) {
@@ -527,17 +533,17 @@ function cursorInChildren(
         );
       }
       consumed += child.length;
-    } else if (isContainer(child)) {
+    } else {
       if (pos.parentOffset <= consumed) {
         // This happens when user selects an image or a horizontal rule
-        return afterNode(i) ?? children.getCursor(i);
+        return afterNode(i) ?? children.getCursor(shown.indexInList(i));
       }
       consumed += sizeOfMapped(mapping.get(child.id));
     }
   }
 
   // This is a new line, or the end of the block: use the list cursor.
-  return afterNode(children.length) ?? children.getCursor(children.length);
+  return afterNode(shown.length) ?? children.getCursor(children.length);
 }
 
 /**
@@ -639,15 +645,18 @@ export function positionInContainer(
       return null;
     }
     const at = path[step + 1];
-    // The cursor is in this list, or in the text or the node at `at`.
-    const upTo = typeof at === "number" ? at : index;
+    // The cursor is in this list, or in the text or the node at `at`. The
+    // children the editor does not show take no room.
+    const shown = new ChildList(list, mapping);
+    const upTo = shown.indexInView(typeof at === "number" ? at : index);
     let offset = 0;
-    if (node.inlineContent || node.childCount !== list.length) {
-      for (let i = 0; i < Math.min(upTo, list.length); i++) {
-        const item = list.get(i);
+    if (node.inlineContent || node.childCount !== shown.length) {
+      const end = Math.min(upTo, shown.length);
+      for (let i = 0; i < end; i++) {
+        const item = shown.get(i);
         if (item instanceof LoroText) {
           offset += item.length;
-        } else if (isContainer(item)) {
+        } else if (item != null) {
           offset += sizeOfMapped(mapping.get(item.id));
         }
       }

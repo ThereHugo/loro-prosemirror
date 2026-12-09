@@ -3,10 +3,11 @@
 // one piece, their caret stays in their text, what they type is kept. That an
 // editor equals its Loro document and that everyone ends up with the same
 // document is checked too, but says nothing about whose text lands where.
-import { LoroDoc, LoroList } from "loro-crdt";
+import { type Cursor, LoroDoc, LoroList } from "loro-crdt";
 import type { Node } from "prosemirror-model";
 import {
   type EditorState,
+  type Selection,
   TextSelection,
   type Transaction,
 } from "prosemirror-state";
@@ -1379,6 +1380,34 @@ describe("content this schema cannot show", () => {
         a.type("X");
         agree(a, b, "after a typed");
         expect(b.state.selection.head).toBe(15 + 2);
+      });
+
+      it("sends a cursor that the other finds where it is, and finds the cursor of the other", () => {
+        const [a, b] = quoted();
+        const cursorOf = (replica: Replica, pos: number) =>
+          convertPmSelectionToCursors(
+            replica.state.doc,
+            { anchor: pos, head: pos } as Selection,
+            loroSyncPluginKey.getState(replica.state)!,
+          ).anchor!;
+        const find = (replica: Replica, cursor: Cursor) =>
+          locateCursor(
+            cursor,
+            replica.doc,
+            loroSyncPluginKey.getState(replica.state)!.mapping,
+          )?.pos;
+        // tw|o: after the quote for b, right after "one" for a.
+        expect(find(b, cursorOf(a, 6 + 2))).toBe(14 + 2);
+        expect(find(a, cursorOf(b, 14 + 2))).toBe(6 + 2);
+        // |two
+        expect(find(b, cursorOf(a, 6))).toBe(14);
+        expect(find(a, cursorOf(b, 14))).toBe(6);
+        // Between two blocks: the quote stays after "one".
+        expect(find(b, cursorOf(a, 5))).toBe(13);
+        expect(find(a, cursorOf(b, 5))).toBe(5);
+        expect(find(a, cursorOf(b, 13))).toBe(5);
+        // In the quote: nowhere a can show.
+        expect(find(a, cursorOf(b, 6 + 3))).toBeUndefined();
       });
 
       it("shows an empty paragraph when the only block is one it cannot show, and writes what it types after that block", () => {
