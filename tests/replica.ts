@@ -306,17 +306,12 @@ export class Replica {
 
   /** Whether there was something to undo. */
   undo(): boolean {
-    const done = undo(this.state, (tr) => this.dispatch(tr));
-    // The undo plugin restores the selection, and lets go of the editor, from
-    // timers.
-    vi.runAllTimers();
-    return done;
+    // No timer is run: the command has finished when it returns.
+    return undo(this.state, (tr) => this.dispatch(tr));
   }
 
   redo(): boolean {
-    const done = redo(this.state, (tr) => this.dispatch(tr));
-    vi.runAllTimers();
-    return done;
+    return redo(this.state, (tr) => this.dispatch(tr));
   }
 
   /** Deliver up to `count` waiting updates from another replica. */
