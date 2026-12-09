@@ -12,7 +12,7 @@ import {
 } from "prosemirror-state";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { p, pair, schema, settle } from "./replica";
+import { connect, p, pair, random, schema, settle, team } from "./replica";
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -24,6 +24,70 @@ afterEach(() => {
 type Edit = (state: EditorState) => Transaction;
 
 describe("typing at the same place", () => {
+  // Two or three people type a sentence each at one place. Whatever the order
+  // in which keystrokes and deliveries interleave, each sentence stays whole.
+  const sentences = [
+    "ALICE-types-this-sentence.",
+    "bob-types-another-one.",
+    "Carol:third;sentence!",
+  ];
+  const places = [
+    { name: "at the end of a line", base: "Start. ", at: (len: number) => len },
+    { name: "in the middle of a line", base: "Start. End.", at: () => 7 },
+    { name: "at the start of a line", base: "End.", at: () => 0 },
+    { name: "in an empty block", base: "", at: () => 0 },
+  ];
+  describe.each(places)("typing $name", (place) => {
+    it("keeps each sentence in one piece, over 300 interleavings", () => {
+      for (let seed = 1; seed <= 300; seed++) {
+        const rng = random(seed);
+        const replicas = team(
+          sentences.map((_, i) => `r${i}`),
+          seed,
+        );
+        connect(replicas);
+        const first = replicas[0];
+        if (place.base) {
+          first.type(place.base);
+        }
+        settle(replicas);
+        for (const replica of replicas) {
+          replica.caretAt(1 + place.at(place.base.length));
+        }
+        const typed = sentences.map(() => 0);
+        while (typed.some((count, i) => count < sentences[i].length)) {
+          const i = rng.below(replicas.length);
+          const replica = replicas[i];
+          const sentence = sentences[i];
+          if (rng.below(3) > 0) {
+            const from = replicas[rng.below(replicas.length)];
+            if (from !== replica) {
+              replica.receive(from, 1 + rng.below(4));
+            }
+          } else if (typed[i] < sentence.length) {
+            replica.type(sentence[typed[i]]);
+            typed[i] += 1;
+          }
+          replica.check(`seed ${seed}`);
+        }
+        settle(replicas);
+        const text = first.text;
+        for (const replica of replicas) {
+          expect(replica.text, `seed ${seed}`).toBe(text);
+        }
+        for (const sentence of sentences) {
+          expect(text, `seed ${seed}: ${JSON.stringify(text)}`).toContain(
+            sentence,
+          );
+        }
+        expect(text.length, `seed ${seed}`).toBe(
+          place.base.length +
+            sentences.reduce((sum, sentence) => sum + sentence.length, 0),
+        );
+      }
+    }, 120_000);
+  });
+
   it("keeps the caret after what its owner typed when someone else types before it", () => {
     const [a, b] = pair();
     a.type("one two");
@@ -36,6 +100,24 @@ describe("typing at the same place", () => {
     a.type("!");
     settle([a, b]);
     expect(b.text).toBe("zero one two!");
+  });
+
+  it("keeps both texts when two people start typing in the same empty block", () => {
+    const [a, b] = pair();
+    a.type("aaa");
+    b.type("bbb");
+    settle([a, b]);
+    // Each created a LoroText of their own. Both stay.
+    expect(a.texts()).toEqual([2]);
+    a.type("A");
+    b.type("B");
+    settle([a, b]);
+    expect(a.texts()).toEqual([2]);
+    expect(a.text).toBe(b.text);
+    expect(a.text).toContain("aaaA");
+    expect(a.text).toContain("bbbB");
+    a.check("after both typed");
+    b.check("after both typed");
   });
 
   // loro-crdt gives no cursor for an offset inside a character that is two
@@ -92,6 +174,97 @@ describe("typing at the same place", () => {
     a.type("AAA");
     settle([a, b]);
     expect(a.text).toBe(b.text);
+  });
+});
+
+// Text and inline nodes in one block. An inline node cuts the text of a block
+// into several LoroTexts.
+describe("inline nodes", () => {
+  const mention = () => schema.nodes.mention.create({ name: "m" });
+
+  it("leaves the text in its LoroText when an inline node is added before it", () => {
+    const [a, b] = pair();
+    a.type("aaa");
+    b.type("bbb");
+    settle([a, b]);
+    const texts = a.inside()[0].join("|");
+    a.dispatch(a.state.tr.insert(1, mention()));
+    b.caretAt(1 + 6);
+    b.type("!");
+    settle([a, b]);
+    expect(a.inside()[0].join("|")).toBe(`@|${texts}!`);
+    expect(a.text).toBe(b.text);
+    a.check("after the mention");
+  });
+
+  it("leaves the text in its LoroTexts when the inline node between them is removed", () => {
+    const [a, b] = pair();
+    a.fill(
+      schema.node("paragraph", null, [
+        schema.text("ab"),
+        mention(),
+        schema.text("cd"),
+      ]),
+    );
+    settle([a, b]);
+    expect(a.inside()).toEqual([["ab", "@", "cd"]]);
+    b.caretAt(1 + 5);
+    b.type("X");
+    a.dispatch(a.state.tr.delete(1 + 2, 1 + 3));
+    settle([a, b]);
+    // Two LoroTexts for one run of text now, each with what it had.
+    expect(a.inside()).toEqual([["ab", "cdX"]]);
+    expect(a.text).toBe("abcdX");
+    expect(b.text).toBe("abcdX");
+    // A caret between the two LoroTexts belongs to the first.
+    a.caretAt(1 + 2);
+    b.caretAt(1 + 2);
+    b.type("?");
+    a.receive(b, 99);
+    a.type("!");
+    settle([a, b]);
+    expect(b.text).toBe("ab!?cdX");
+    expect(b.inside()).toEqual([["ab!?", "cdX"]]);
+  });
+
+  it("keeps what one types after an inline node that the other changes", () => {
+    const [a, b] = pair();
+    a.fill(
+      schema.node("paragraph", null, [
+        schema.text("ab"),
+        mention(),
+        schema.text("cd"),
+      ]),
+    );
+    settle([a, b]);
+    b.caretAt(1 + 5);
+    b.type("X");
+    a.dispatch(a.state.tr.setNodeMarkup(1 + 2, undefined, { name: "other" }));
+    settle([a, b]);
+    expect(a.inside()).toEqual([["ab", "@", "cdX"]]);
+    expect(b.state.doc.firstChild?.child(1).attrs.name).toBe("other");
+  });
+
+  it("keeps what one types in a block whose first text the other emptied, when blocks before it change with it", () => {
+    const [a, b] = pair();
+    a.fill(
+      p("aaa"),
+      p("xxx"),
+      schema.node("paragraph", null, [
+        schema.text("ab"),
+        mention(),
+        schema.text("cd"),
+      ]),
+    );
+    settle([a, b]);
+    a.dispatch(a.state.tr.delete(11, 13)); // "ab": its LoroText stays, empty
+    settle([a, b]);
+    b.caretAt(14);
+    b.type("Z");
+    a.dispatch(a.state.tr.insertText("Q", 14).delete(5, 10).insertText("b", 4));
+    settle([a, b]);
+    expect(a.text).toBe(b.text);
+    expect(a.text).toContain("Z");
   });
 });
 
@@ -299,6 +472,21 @@ describe("known limits", () => {
     ).toBe("one !\ntwo three");
   });
 
+  it("leaves the text after an inline node that one inserts in the LoroText before it, away from what the other types at its end", () => {
+    // Like Enter: the text after the new node moves to a new LoroText.
+    const [a, b] = pair();
+    a.fill(p("abcdef"));
+    settle([a, b]);
+    b.caretAt(1 + 6);
+    b.type("!");
+    a.dispatch(
+      a.state.tr.insert(1 + 3, schema.nodes.mention.create({ name: "m" })),
+    );
+    settle([a, b]);
+    expect(a.inside()).toEqual([["abc!", "@", "def"]]);
+    expect(b.inside()).toEqual([["abc!", "@", "def"]]);
+  });
+
   it("does not store a mark put on an inline node", () => {
     const [a, b] = pair();
     a.fill(
@@ -352,6 +540,26 @@ describe("known limits", () => {
     a.receive(b, 99);
     a.type("!");
     expect(a.text).toBe("wBefore.\nMi!\nne §tail\nAfter.w");
+  });
+
+  // The text after an inline node is in a LoroText of its own, which stays
+  // when the node is removed.
+  it("keeps one more LoroText in a block each time an inline node is added inside its text and removed", () => {
+    const [a] = pair();
+    a.fill(p("hello world"));
+    for (let i = 0; i < 5; i++) {
+      a.caretAt(1 + 2 + i);
+      a.dispatch(
+        a.state.tr.replaceSelectionWith(
+          schema.nodes.mention.create({ name: "m" }),
+          false,
+        ),
+      );
+      const at = a.state.selection.head;
+      a.dispatch(a.state.tr.delete(at - 1, at));
+    }
+    expect(a.text).toBe("hello world");
+    expect(a.texts()).toEqual([6]);
   });
 
   it("doubles the end of a block when both press Enter in its middle at the same moment", () => {
