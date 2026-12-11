@@ -1,12 +1,14 @@
 // What the sync plugin does with its subscription to the Loro document when
 // ProseMirror destroys its view: because the editor goes, or because the
-// editor's plugins or state change and a new view of the plugin is made.
+// editor's plugins or state change and a new view of the plugin is made. And
+// that the undo plugin still undoes once its state or plugins are shown
+// again in a new view.
 import { LoroDoc } from "loro-crdt";
 import { EditorState, Plugin } from "prosemirror-state";
 import type { EditorView } from "prosemirror-view";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-import { LoroSyncPlugin, type LoroDocType } from "../src";
+import { LoroSyncPlugin, LoroUndoPlugin, undo, type LoroDocType } from "../src";
 import { schema } from "./replica";
 
 beforeEach(() => {
@@ -43,10 +45,16 @@ type PluginView = { destroy?: () => void };
  * A stand-in for an EditorView: `updateState` does what ProseMirror's does
  * with the plugin views when the plugins change.
  */
-const open = (doc: LoroDocType) => {
+const open = (
+  doc: LoroDocType,
+  from: EditorState | readonly Plugin[] = [LoroSyncPlugin({ doc })],
+) => {
   let views: PluginView[] = [];
   const view = {
-    state: EditorState.create({ schema, plugins: [LoroSyncPlugin({ doc })] }),
+    state:
+      from instanceof EditorState
+        ? from
+        : EditorState.create({ schema, plugins: from }),
     isDestroyed: false,
     dispatch(tr: Parameters<EditorView["dispatch"]>[0]) {
       view.state = view.state.apply(tr);
@@ -145,4 +153,31 @@ it("stops listening, without errors, when the sync plugin is taken out", () => {
   vi.runAllTimers();
   expect(live.count).toBe(0);
   expect(() => doc.import(remote(doc, "y", 1))).not.toThrow();
+});
+
+/** An editor with undo, in which "hello" was typed, then destroyed. */
+const typedThenGone = (doc: LoroDocType) => {
+  const view = open(doc, [LoroSyncPlugin({ doc }), LoroUndoPlugin({ doc })]);
+  view.dispatch(view.state.tr.insertText("hello", 1));
+  vi.runAllTimers();
+  view.destroy();
+  vi.runAllTimers();
+  return view.state;
+};
+
+it("undoes in a new view of the state its editor had", () => {
+  const { doc } = counted(2n);
+  const view = open(doc, typedThenGone(doc));
+  expect(undo(view.state, view.dispatch)).toBe(true);
+  vi.runAllTimers();
+  expect(view.state.doc.textContent).toBe("");
+});
+
+it("undoes in a new state made with the plugins its editor had", () => {
+  const { doc } = counted(2n);
+  const view = open(doc, typedThenGone(doc).plugins);
+  expect(view.state.doc.textContent).toBe("hello");
+  expect(undo(view.state, view.dispatch)).toBe(true);
+  vi.runAllTimers();
+  expect(view.state.doc.textContent).toBe("");
 });

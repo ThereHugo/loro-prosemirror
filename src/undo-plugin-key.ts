@@ -8,6 +8,12 @@ export const loroUndoPluginKey = new PluginKey<LoroUndoPluginState>(
 
 export interface LoroUndoPluginProps {
   doc: LoroDoc;
+  /**
+   * Without one, the plugin makes its own. It lives as long as the plugin,
+   * so that a state can be shown again in a new view, and keeps listening to
+   * the document until the plugin is garbage collected. To end it as soon
+   * as the editor goes, give one and free it then.
+   */
   undoManager?: UndoManager;
 }
 
