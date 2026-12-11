@@ -337,7 +337,7 @@ function start(options: StartOptions): void {
   // Long enough that no cursor expires during a test.
   store = new CursorEphemeralStore(doc.peerIdStr, 600_000);
   cursors = LoroEphemeralCursorPlugin(store, {
-    user: { name: options.name, color: "#c2410c" },
+    user: { name: options.name, color: options.color ?? "#c2410c" },
   });
   const plugins = [
     LoroSyncPlugin({ doc }),

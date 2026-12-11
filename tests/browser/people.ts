@@ -656,6 +656,8 @@ export type RoomOptions = {
    */
   peers?: number[];
   mergeInterval?: number;
+  /** The colours of their cursors, in the order of the names. */
+  colors?: string[];
 };
 
 async function openRoom(
@@ -685,6 +687,7 @@ async function openRoom(
       peer: String(peers[index]),
       base: snapshot,
       mergeInterval: options.mergeInterval,
+      color: options.colors?.[index],
     });
     await person.settled();
     people.push(person);

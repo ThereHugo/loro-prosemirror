@@ -73,17 +73,14 @@ export const createCursorPlugin = (
     options.createCursor ||
     ((user) => {
       const cursorUserData = store.getAll()[user];
+      // The colour comes from the other peer. Set as a property, a value
+      // that is not a colour is dropped, and nothing else is styled by it.
+      const color = cursorUserData?.user?.color ?? user.slice(0, 6);
       const cursor = document.createElement("span");
       cursor.classList.add("ProseMirror-loro-cursor");
-      cursor.setAttribute(
-        "style",
-        `border-color: ${cursorUserData?.user?.color ?? user.slice(0, 6)}`,
-      );
+      cursor.style.borderColor = color;
       const userDiv = document.createElement("div");
-      userDiv.setAttribute(
-        "style",
-        `background-color: ${cursorUserData?.user?.color ?? user.slice(0, 6)}`,
-      );
+      userDiv.style.backgroundColor = color;
       userDiv.insertBefore(
         document.createTextNode(cursorUserData?.user?.name ?? user.slice(0, 6)),
         null,

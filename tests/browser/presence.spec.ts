@@ -13,6 +13,7 @@ import {
   link,
   p,
   page,
+  type Person,
   styled,
   test,
   ul,
@@ -539,5 +540,47 @@ test.describe("a cursor is only ever drawn where its owner's caret is", () => {
     await room.shows("A has deleted a word and pressed Mod+z", {
       B: ["one quick {A[brown ]}{A}fox", "second paragraph"],
     });
+  });
+});
+
+test.describe("the colour of the other's cursor", () => {
+  /** The inline style and the computed colours of the cursor `who` sees. */
+  const cursorStyle = (who: Person) =>
+    who.page.locator(".ProseMirror-loro-cursor").evaluate((cursor) => {
+      const label = cursor.querySelector("div")!;
+      return {
+        style: [cursor, label].map((el) => el.getAttribute("style") ?? ""),
+        border: getComputedStyle(cursor).borderTopColor,
+        label: getComputedStyle(label).backgroundColor,
+        image: [cursor, label].map(
+          (el) => getComputedStyle(el).backgroundImage,
+        ),
+      };
+    });
+
+  test("is the colour the other chose", async ({ open }) => {
+    const room = await open(TWO(), { colors: ["#1d4ed8", "#c2410c"] });
+    const [a, b] = room.people;
+    await a.caret("quick| brown");
+    await room.shows("A has put the caret after quick", {
+      B: ["one quick{A} brown fox", "second paragraph"],
+    });
+    const seen = await cursorStyle(b);
+    expect(seen.border).toBe("rgb(29, 78, 216)");
+    expect(seen.label).toBe("rgb(29, 78, 216)");
+  });
+
+  test("styles nothing else when it is not a colour", async ({ open }) => {
+    const room = await open(TWO(), {
+      colors: ["red; background-image: linear-gradient(blue, blue)", "#c2410c"],
+    });
+    const [a, b] = room.people;
+    await a.caret("quick| brown");
+    await room.shows("A has put the caret after quick", {
+      B: ["one quick{A} brown fox", "second paragraph"],
+    });
+    const seen = await cursorStyle(b);
+    expect(seen.image).toEqual(["none", "none"]);
+    expect(seen.style.join(" ")).not.toContain("background-image");
   });
 });
