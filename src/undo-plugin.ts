@@ -26,8 +26,15 @@ import {
 } from "./undo-plugin-key";
 
 type Cursors = { anchor: Cursor | null; focus: Cursor | null };
+
+/**
+ * The view whose hooks an undo manager has. A view of a state can be made
+ * before the view it replaces is destroyed: that one leaves the hooks alone.
+ */
+const hookedBy = new WeakMap<UndoManager, EditorView>();
+
 export const LoroUndoPlugin = (props: LoroUndoPluginProps): Plugin => {
-  const undoManager = props.undoManager || new UndoManager(props.doc, {});
+  let manager = props.undoManager;
   let lastSelection: Cursors = {
     anchor: null,
     focus: null,
@@ -41,6 +48,7 @@ export const LoroUndoPlugin = (props: LoroUndoPluginProps): Plugin => {
       init: (_config, editorState): LoroUndoPluginState => {
         configLoroTextStyle(props.doc, editorState.schema);
 
+        const undoManager = (manager ??= new UndoManager(props.doc, {}));
         undoManager.addExcludeOriginPrefix("sys:init");
         return {
           undoManager,
@@ -110,6 +118,10 @@ export const LoroUndoPlugin = (props: LoroUndoPluginProps): Plugin => {
     },
 
     view: (view: EditorView) => {
+      // The one that `undo` and `redo` run, which is not this plugin's when
+      // the state was made with other plugins and given this one since.
+      const { undoManager } = loroUndoPluginKey.getState(view.state)!;
+      hookedBy.set(undoManager, view);
       undoManager.setOnPush((isUndo, _counterRange) => {
         const origin = isUndo ? null : restored;
         restored = null;
@@ -204,6 +216,10 @@ export const LoroUndoPlugin = (props: LoroUndoPluginProps): Plugin => {
       });
       return {
         destroy: () => {
+          if (hookedBy.get(undoManager) !== view) {
+            return;
+          }
+          hookedBy.delete(undoManager);
           undoManager.setOnPop();
           undoManager.setOnPush();
         },

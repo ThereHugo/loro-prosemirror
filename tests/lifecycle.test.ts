@@ -4,11 +4,17 @@
 // that the undo plugin still undoes once its state or plugins are shown
 // again in a new view.
 import { LoroDoc } from "loro-crdt";
-import { EditorState, Plugin } from "prosemirror-state";
+import { EditorState, Plugin, TextSelection } from "prosemirror-state";
 import type { EditorView } from "prosemirror-view";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
-import { LoroSyncPlugin, LoroUndoPlugin, undo, type LoroDocType } from "../src";
+import {
+  LoroSyncPlugin,
+  LoroUndoPlugin,
+  redo,
+  undo,
+  type LoroDocType,
+} from "../src";
 import { schema } from "./replica";
 
 beforeEach(() => {
@@ -155,11 +161,19 @@ it("stops listening, without errors, when the sync plugin is taken out", () => {
   expect(() => doc.import(remote(doc, "y", 1))).not.toThrow();
 });
 
-/** An editor with undo, in which "hello" was typed, then destroyed. */
-const typedThenGone = (doc: LoroDocType) => {
+type View = ReturnType<typeof open>;
+
+/** An editor with undo, in which "hello" was typed. */
+const typed = (doc: LoroDocType) => {
   const view = open(doc, [LoroSyncPlugin({ doc }), LoroUndoPlugin({ doc })]);
   view.dispatch(view.state.tr.insertText("hello", 1));
   vi.runAllTimers();
+  return view;
+};
+
+/** An editor with undo, in which "hello" was typed, then destroyed. */
+const typedThenGone = (doc: LoroDocType) => {
+  const view = typed(doc);
   view.destroy();
   vi.runAllTimers();
   return view.state;
@@ -180,4 +194,56 @@ it("undoes in a new state made with the plugins its editor had", () => {
   expect(undo(view.state, view.dispatch)).toBe(true);
   vi.runAllTimers();
   expect(view.state.doc.textContent).toBe("");
+});
+
+const select = (view: View, from: number, to = from) =>
+  view.dispatch(
+    view.state.tr.setSelection(TextSelection.create(view.state.doc, from, to)),
+  );
+
+const selection = (view: View) => [
+  view.state.selection.from,
+  view.state.selection.to,
+];
+
+/**
+ * Deletes "ell" from "hello", with it selected, undoes and redoes, and
+ * checks that each puts the selection back.
+ */
+const undoesAndRedoes = (view: View) => {
+  // Past the time in which the undo manager merges changes into one step.
+  vi.advanceTimersByTime(10_000);
+  select(view, 2, 5);
+  view.dispatch(view.state.tr.deleteSelection());
+  vi.runAllTimers();
+  expect(view.state.doc.textContent).toBe("ho");
+  select(view, 1);
+  expect(undo(view.state, view.dispatch)).toBe(true);
+  vi.runAllTimers();
+  expect(view.state.doc.textContent).toBe("hello");
+  expect(selection(view)).toEqual([2, 5]);
+  select(view, 1);
+  expect(redo(view.state, view.dispatch)).toBe(true);
+  vi.runAllTimers();
+  expect(view.state.doc.textContent).toBe("ho");
+  expect(selection(view)).toEqual([2, 2]);
+};
+
+// Tiptap makes every extension's plugins again each time it mounts an
+// editor, and gives them to the state it had: `reconfigure` keeps the undo
+// plugin's state, with the undo manager the first plugin made.
+it("puts the selection back on undo and redo after the editor is mounted again with new plugins", () => {
+  const { doc } = counted(2n);
+  const state = typedThenGone(doc).reconfigure({
+    plugins: [LoroSyncPlugin({ doc }), LoroUndoPlugin({ doc })],
+  });
+  undoesAndRedoes(open(doc, state));
+});
+
+it("puts the selection back on undo and redo in a view made before the one it replaces is destroyed", () => {
+  const { doc } = counted(2n);
+  const first = typed(doc);
+  const second = open(doc, first.state);
+  first.destroy();
+  undoesAndRedoes(second);
 });

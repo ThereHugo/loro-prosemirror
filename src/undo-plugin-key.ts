@@ -9,10 +9,16 @@ export const loroUndoPluginKey = new PluginKey<LoroUndoPluginState>(
 export interface LoroUndoPluginProps {
   doc: LoroDoc;
   /**
-   * Without one, the plugin makes its own. It lives as long as the plugin,
-   * so that a state can be shown again in a new view, and keeps listening to
-   * the document until the plugin is garbage collected. To end it as soon
-   * as the editor goes, give one and free it then.
+   * Without one, the plugin makes its own, the first time a state is made
+   * with it. It lives as long as the plugin and the states, so that a state
+   * can be shown again in a new view, and keeps listening to the document
+   * until they are garbage collected.
+   *
+   * A state given new plugins, as Tiptap does each time it mounts an editor,
+   * keeps the undo manager it had, as it keeps the plugin's state: one given
+   * to the new plugin is not used. To end the manager sooner, give one, and
+   * free it once no state that holds it will be used again: when the editor
+   * is destroyed, not when it is unmounted.
    */
   undoManager?: UndoManager;
 }
