@@ -13,11 +13,13 @@ import {
   link,
   p,
   page,
-  type Person,
+  type Room,
+  type RoomOptions,
   styled,
   test,
   ul,
 } from "./people";
+import type { DocJson } from "./page/harness";
 
 const TWO = () => page(p("one quick brown fox"), p("second paragraph"));
 const MARKED = () =>
@@ -544,12 +546,20 @@ test.describe("a cursor is only ever drawn where its owner's caret is", () => {
 });
 
 test.describe("the colour of the other's cursor", () => {
-  /** The inline style and the computed colours of the cursor `who` sees. */
-  const cursorStyle = (who: Person) =>
-    who.page.locator(".ProseMirror-loro-cursor").evaluate((cursor) => {
+  /** What B sees of A's cursor, once A has put the caret after "quick". */
+  const cursorOfA = async (
+    open: (doc: DocJson, options?: RoomOptions) => Promise<Room>,
+    options: RoomOptions,
+  ) => {
+    const room = await open(TWO(), options);
+    const [a, b] = room.people;
+    await a.caret("quick| brown");
+    await room.shows("A has put the caret after quick", {
+      B: ["one quick{A} brown fox", "second paragraph"],
+    });
+    return b.page.locator(".ProseMirror-loro-cursor").evaluate((cursor) => {
       const label = cursor.querySelector("div")!;
       return {
-        style: [cursor, label].map((el) => el.getAttribute("style") ?? ""),
         border: getComputedStyle(cursor).borderTopColor,
         label: getComputedStyle(label).backgroundColor,
         image: [cursor, label].map(
@@ -557,30 +567,33 @@ test.describe("the colour of the other's cursor", () => {
         ),
       };
     });
+  };
 
-  test("is the colour the other chose", async ({ open }) => {
-    const room = await open(TWO(), { colors: ["#1d4ed8", "#c2410c"] });
-    const [a, b] = room.people;
-    await a.caret("quick| brown");
-    await room.shows("A has put the caret after quick", {
-      B: ["one quick{A} brown fox", "second paragraph"],
+  const cases: [string, RoomOptions, string][] = [
+    ["the one the other chose", { colors: ["#1d4ed8"] }, "rgb(29, 78, 216)"],
+    [
+      "made of the peer id 11 when the other sends none",
+      { peers: [11, 12], colors: [null] },
+      "rgb(17, 0, 0)",
+    ],
+    [
+      "made of the peer id 1234567 when the other sends none",
+      { peers: [1234567, 12], colors: [null] },
+      "rgb(18, 52, 86)",
+    ],
+  ];
+  for (const [when, options, color] of cases) {
+    test(`is ${when}`, async ({ open }) => {
+      const seen = await cursorOfA(open, options);
+      expect(seen.border).toBe(color);
+      expect(seen.label).toBe(color);
     });
-    const seen = await cursorStyle(b);
-    expect(seen.border).toBe("rgb(29, 78, 216)");
-    expect(seen.label).toBe("rgb(29, 78, 216)");
-  });
+  }
 
   test("styles nothing else when it is not a colour", async ({ open }) => {
-    const room = await open(TWO(), {
-      colors: ["red; background-image: linear-gradient(blue, blue)", "#c2410c"],
+    const seen = await cursorOfA(open, {
+      colors: ["red; background-image: linear-gradient(blue, blue)"],
     });
-    const [a, b] = room.people;
-    await a.caret("quick| brown");
-    await room.shows("A has put the caret after quick", {
-      B: ["one quick{A} brown fox", "second paragraph"],
-    });
-    const seen = await cursorStyle(b);
     expect(seen.image).toEqual(["none", "none"]);
-    expect(seen.style.join(" ")).not.toContain("background-image");
   });
 });

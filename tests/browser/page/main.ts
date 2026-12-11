@@ -22,6 +22,7 @@ import {
   canUndo,
   createNodeFromLoroObj,
   CursorEphemeralStore,
+  type CursorUser,
   type LoroDocType,
   LoroEphemeralCursorPlugin,
   type LoroNode,
@@ -337,7 +338,10 @@ function start(options: StartOptions): void {
   // Long enough that no cursor expires during a test.
   store = new CursorEphemeralStore(doc.peerIdStr, 600_000);
   cursors = LoroEphemeralCursorPlugin(store, {
-    user: { name: options.name, color: options.color ?? "#c2410c" },
+    user:
+      options.color === null
+        ? ({ name: options.name } as CursorUser)
+        : { name: options.name, color: options.color ?? "#c2410c" },
   });
   const plugins = [
     LoroSyncPlugin({ doc }),

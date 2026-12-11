@@ -17,8 +17,11 @@ export type StartOptions = {
   base: string;
   /** Undo merge interval in ms. Left out: the library's default. */
   mergeInterval?: number;
-  /** The colour of this person's cursor. Left out: an orange. */
-  color?: string;
+  /**
+   * The colour of this person's cursor. Left out: an orange. Null: none is
+   * sent, as from an app that sets no colour.
+   */
+  color?: string | null;
 };
 
 export type Seen = {

@@ -656,8 +656,11 @@ export type RoomOptions = {
    */
   peers?: number[];
   mergeInterval?: number;
-  /** The colours of their cursors, in the order of the names. */
-  colors?: string[];
+  /**
+   * The colours of their cursors, in the order of the names. Null: none is
+   * sent.
+   */
+  colors?: (string | null)[];
 };
 
 async function openRoom(

@@ -75,7 +75,10 @@ export const createCursorPlugin = (
       const cursorUserData = store.getAll()[user];
       // The colour comes from the other peer. Set as a property, a value
       // that is not a colour is dropped, and nothing else is styled by it.
-      const color = cursorUserData?.user?.color ?? user.slice(0, 6);
+      // Without one, it is made of the first six digits of the peer id,
+      // padded to six: a hex colour.
+      const color =
+        cursorUserData?.user?.color ?? `#${user.slice(0, 6).padEnd(6, "0")}`;
       const cursor = document.createElement("span");
       cursor.classList.add("ProseMirror-loro-cursor");
       cursor.style.borderColor = color;
