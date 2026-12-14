@@ -4,7 +4,7 @@
 // Every test also checks what `Room.look` checks: screen, Loro document,
 // selection, logged errors, the same document for both, and each person's
 // cursor drawn where their caret is.
-import { bothOrders, expect, li, p, page, test, ul } from "./people";
+import { bothOrders, byStore, expect, li, p, page, test, ul } from "./people";
 
 /**
  * Puts the lines B typed in into what each of the two sees: with B's caret
@@ -485,8 +485,14 @@ test.describe("known limits: typing lost when a block is created again", () => {
       // The items after the empty one go to a new list.
       await room.agree("then", {
         // Wanted: "- thirdBB item".
-        A: ["intro", "- first item", "|", "- third item", "outro"],
-        B: ["intro", "- first item", "", "- third| item", "outro"],
+        A: byStore(
+          ["intro", "- first item", "|", "- third item", "outro"],
+          ["intro", "- first item", "|", "- thirdBB item", "outro"],
+        ),
+        B: byStore(
+          ["intro", "- first item", "", "- third| item", "outro"],
+          ["intro", "- first item", "", "- thirdBB| item", "outro"],
+        ),
       });
     },
   );
@@ -505,8 +511,26 @@ test.describe("known limits: typing lost when a block is created again", () => {
       );
       await room.agree("then", {
         // Wanted: "  secondBB item".
-        A: ["intro", "- first item", "  |second item", "- third item", "outro"],
-        B: ["intro", "- first item", "  second| item", "- third item", "outro"],
+        A: byStore(
+          ["intro", "- first item", "  |second item", "- third item", "outro"],
+          [
+            "intro",
+            "- first item",
+            "  |secondBB item",
+            "- third item",
+            "outro",
+          ],
+        ),
+        B: byStore(
+          ["intro", "- first item", "  second| item", "- third item", "outro"],
+          [
+            "intro",
+            "- first item",
+            "  secondBB| item",
+            "- third item",
+            "outro",
+          ],
+        ),
       });
     },
   );
@@ -521,18 +545,40 @@ test.describe("known limits: typing lost when a block is created again", () => {
     expect(await room.look("before anything is delivered", false)).toEqual([]);
     await room.agree("then", {
       // Wanted: "  - secondBB item".
-      A: ["intro", "- first item", "  - second item|", "- third item", "outro"],
-      B: ["intro", "- first item", "  - second| item", "- third item", "outro"],
+      A: byStore(
+        ["intro", "- first item", "  - second item|", "- third item", "outro"],
+        [
+          "intro",
+          "- first item",
+          "  - secondBB item|",
+          "- third item",
+          "outro",
+        ],
+      ),
+      B: byStore(
+        ["intro", "- first item", "  - second| item", "- third item", "outro"],
+        [
+          "intro",
+          "- first item",
+          "  - secondBB| item",
+          "- third item",
+          "outro",
+        ],
+      ),
     });
   });
 
   for (const [where, spot, forB] of [
-    ["in that item", "nested| two", { 3: "- nested| two" }],
+    [
+      "in that item",
+      "nested| two",
+      byStore({ 3: "- nested| two" }, { 3: "- nestedBB| two" }),
+    ],
     // It becomes a child of the outdented item.
     [
       "in the nested item after it",
       "nested| three",
-      { 4: "  - nested| three" },
+      byStore({ 4: "  - nested| three" }, { 4: "  - nestedBB| three" }),
     ],
   ] as const) {
     bothOrders(`outdent: typing ${where} is lost`, async (open) => {
@@ -577,15 +623,27 @@ test.describe("known limits: typing lost when a block is created again", () => {
       );
       await room.agree("then", {
         // Wanted: "- midBBdle".
-        A: ["intro", "- middle|", "outro"],
-        B: ["intro", "- mid|dle", "outro"],
+        A: byStore(
+          ["intro", "- middle|", "outro"],
+          ["intro", "- midBBdle|", "outro"],
+        ),
+        B: byStore(
+          ["intro", "- mid|dle", "outro"],
+          ["intro", "- midBB|dle", "outro"],
+        ),
       });
       // From then on both type in the same item.
       await a.type("A");
       await b.type("C");
       await room.agree("both type one more character", {
-        A: ["intro", "- midCdleA|", "outro"],
-        B: ["intro", "- midC|dleA", "outro"],
+        A: byStore(
+          ["intro", "- midCdleA|", "outro"],
+          ["intro", "- midBBCdleA|", "outro"],
+        ),
+        B: byStore(
+          ["intro", "- midC|dleA", "outro"],
+          ["intro", "- midBBC|dleA", "outro"],
+        ),
       });
     },
   );

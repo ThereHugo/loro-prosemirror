@@ -26,6 +26,10 @@ const libraryFromElsewhere: Plugin = {
 export default defineConfig({
   root: here,
   plugins: [libraryFromElsewhere],
+  // LORO_BLOCKS=tree: the page keeps blocks in a Loro tree (`setBlockStore`).
+  define: {
+    __LORO_BLOCKS__: JSON.stringify(process.env.LORO_BLOCKS ?? "list"),
+  },
   resolve: {
     alias: [{ find: /^loro-crdt$/, replacement: "loro-crdt/base64" }],
   },

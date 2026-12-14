@@ -17,6 +17,9 @@ import {
 import {
   CHILDREN_KEY,
   ChildList,
+  ownerOf,
+  readKids,
+  TREE_KEY,
   type LoroDocType,
   type LoroNodeMapping,
   ROOT_DOC_KEY,
@@ -435,7 +438,11 @@ function childContainer(
   mapping: LoroNodeMapping,
 ): ContainerID | undefined {
   const child = parent.child(index);
-  const list = childrenOf(doc.getContainerById(parentId));
+  const list = readKids(
+    doc.getContainerById(parentId),
+    !parent.inlineContent && !parent.isLeaf,
+    mapping,
+  );
   // The children the editor shows: without those this schema cannot show.
   const shown = list != null ? new ChildList(list, mapping) : null;
   // Usually each child of a block has the container at the same index.
@@ -459,7 +466,7 @@ function childContainer(
   if (
     copies === 1 &&
     tied != null &&
-    doc.getContainerById(tied)?.parent()?.parent()?.id === parentId
+    parentNodeId(doc.getContainerById(tied)) === parentId
   ) {
     return tied;
   }
@@ -473,6 +480,18 @@ function childContainer(
   // Last resort, the container the node was last tied to: a caret bound
   // there is better than none.
   return tied;
+}
+
+/** The container of the node that holds the node of `container`. */
+function parentNodeId(container: unknown): ContainerID | undefined {
+  if (!(container instanceof LoroMap)) {
+    return undefined;
+  }
+  const above = ownerOf(container);
+  // In a list of children, which the node above holds; or right under it.
+  return above instanceof LoroList
+    ? (above.parent()?.id as ContainerID | undefined)
+    : above?.id;
 }
 
 function sizeOfMapped(mapped: Node | Node[] | undefined): number {
@@ -622,6 +641,9 @@ export function positionInContainer(
   if (!(root instanceof LoroMap)) {
     return null;
   }
+  if ((root as LoroMap<Record<string, unknown>>).get(TREE_KEY) != null) {
+    return positionInTree(containerId, index, doc, mapping, root);
+  }
   const path = doc.getPathToContainer(containerId);
   const rootPath = doc.getPathToContainer(root.id);
   if (
@@ -669,6 +691,89 @@ export function positionInContainer(
       return start + offset;
     }
     const target = list.get(at);
+    if (target instanceof LoroText) {
+      return start + offset + Math.min(index, target.length);
+    }
+    if (!(target instanceof LoroMap)) {
+      return null;
+    }
+    map = target;
+    node = mapping.get(map.id);
+    start += offset + 1;
+  }
+  return node != null ? start : null;
+}
+
+/**
+ * `positionInContainer` for a document whose blocks are in a tree. The path
+ * that Loro gives for a container says nothing of the blocks above it, so it
+ * is found from the container up to the root, then followed down.
+ */
+function positionInTree(
+  containerId: ContainerID,
+  index: number,
+  doc: LoroDocType,
+  mapping: LoroNodeMapping,
+  root: LoroMap,
+): number | null {
+  type Step = LoroMap | LoroText | LoroList;
+  const chain: Step[] = [];
+  let at = doc.getContainerById(containerId) as Step | undefined;
+  while (at != null && at.id !== root.id) {
+    chain.unshift(at);
+    at = ownerOf(at) as Step | undefined;
+  }
+  if (at == null) {
+    return null;
+  }
+
+  let map: LoroMap = root;
+  let node = mapping.get(map.id);
+  let start = 0;
+  for (let step = 0; step < chain.length; step++) {
+    if (node == null || Array.isArray(node)) {
+      return null;
+    }
+    let target: Step = chain[step];
+    const kids = readKids(map, !node.inlineContent && !node.isLeaf, mapping);
+    if (kids == null) {
+      return null;
+    }
+    const shown = new ChildList(kids, mapping);
+    const items = shown.toArray();
+    let upTo: number;
+    if (target instanceof LoroList) {
+      if (step === chain.length - 1) {
+        // The cursor is in the list itself.
+        upTo = shown.indexInView(index);
+        target = map;
+      } else {
+        target = chain[++step];
+        upTo = items.findIndex((item) => item.id === target.id);
+      }
+    } else {
+      upTo = items.findIndex((item) => item.id === target.id);
+    }
+    if (upTo < 0) {
+      return null;
+    }
+    let offset = 0;
+    if (node.inlineContent || node.childCount !== shown.length) {
+      for (let i = 0; i < Math.min(upTo, items.length); i++) {
+        const item = items[i];
+        offset +=
+          item instanceof LoroText
+            ? item.length
+            : sizeOfMapped(mapping.get(item.id));
+      }
+    } else {
+      for (let i = 0; i < Math.min(upTo, node.childCount); i++) {
+        offset += node.child(i).nodeSize;
+      }
+    }
+    if (target === map) {
+      return start + offset;
+    }
     if (target instanceof LoroText) {
       return start + offset + Math.min(index, target.length);
     }

@@ -1,9 +1,12 @@
 import { Schema } from "prosemirror-model";
 import { EditorState } from "prosemirror-state";
 import {
+  type Kids,
   type LoroNode,
   getLoroMapAttributes,
   getLoroMapChildren,
+  readKids,
+  TreeKids,
 } from "../src/lib";
 import { LoroList, LoroMap, LoroText } from "loro-crdt";
 
@@ -15,12 +18,18 @@ export function createEditorState(schema: Schema, content: any): EditorState {
   });
 }
 
-export function insertLoroText(parent: LoroList): LoroText {
-  return parent.insertContainer(parent.length, new LoroText());
+export function insertLoroText(parent: LoroList | Kids): LoroText {
+  return (parent as LoroList).insertContainer(parent.length, new LoroText());
 }
 
-export function insertLoroMap(parent: LoroList, nodeName: string): LoroNode {
-  const obj = parent.insertContainer(parent.length, new LoroMap());
+export function insertLoroMap(
+  parent: LoroList | Kids,
+  nodeName: string,
+): LoroNode {
+  const obj = (parent as LoroList).insertContainer(
+    parent.length,
+    new LoroMap(),
+  );
   setupLoroMap(obj, nodeName);
   return obj as unknown as LoroNode;
 }
@@ -29,6 +38,21 @@ export function setupLoroMap(obj: LoroMap, nodeName: string): void {
   obj.set("nodeName", nodeName);
   getLoroMapChildren(obj as unknown as LoroNode);
   getLoroMapAttributes(obj as unknown as LoroNode);
+}
+
+/**
+ * What a Loro document holds, in the shape the plain list gives it: each node
+ * with its name, its attributes and its children. The same whether the blocks
+ * are in lists or in a tree.
+ */
+export function storedShape(root: LoroMap): Record<string, unknown> {
+  const json = root.toJSON() as Record<string, unknown>;
+  const kids = readKids(root, true);
+  if (kids instanceof TreeKids) {
+    delete json.tree;
+    json.children = kids.toArray().map((child) => storedShape(child));
+  }
+  return json;
 }
 
 export function oneMs(): Promise<void> {

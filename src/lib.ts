@@ -10,6 +10,8 @@ import {
   LoroMap,
   LoroText,
   LoroTree,
+  type LoroTreeNode,
+  type TreeID,
   type Value,
 } from "loro-crdt";
 import { type Attrs, Mark, Node, Schema } from "prosemirror-model";
@@ -24,6 +26,306 @@ export type LoroNodeContainerType = {
   [ATTRIBUTES_KEY]: LoroMap;
   [NODE_NAME_KEY]: string;
 };
+
+/**
+ * Where the binding keeps the blocks of a node that holds blocks, when it
+ * has to create that place: a plain list (the default), or a Loro tree in
+ * which each block is a node. In a tree a block that is moved, indented or
+ * wrapped stays the same node, with what someone else is typing in it at that
+ * moment. A document that already has one of the two is read and written as
+ * it is. The children of a textblock are a plain list in both.
+ */
+let blockStore: "list" | "tree" = "list";
+
+export function setBlockStore(kind: "list" | "tree"): void {
+  blockStore = kind;
+}
+
+export function getBlockStore(): "list" | "tree" {
+  return blockStore;
+}
+
+/** Whether a node holds blocks: its children are then blocks of their own. */
+const holdsBlocks = (of: { inlineContent: boolean; isLeaf: boolean }) =>
+  !of.inlineContent && !of.isLeaf;
+
+/** The tree node whose data is the map with this id. */
+const treeIdOf = (id: ContainerID): TreeID =>
+  id.slice("cid:".length, id.lastIndexOf(":")) as TreeID;
+
+/** The key, in the tables kept per list, of the blocks under a map. */
+const kidsIdOf = (owner: ContainerID): ContainerID =>
+  `${owner}/blocks` as ContainerID;
+
+/**
+ * One change being written to a tree, from the editor's document.
+ */
+type TreeWrite = {
+  mapping: LoroNodeMapping;
+  /**
+   * The blocks of the new document that are the very nodes the mapping had
+   * for a container before this change: nothing in them changed. Only the
+   * outermost ones, each with the number of places it has in the document:
+   * more than one after a copy.
+   */
+  wanted(): Map<Node, number>;
+  /**
+   * The nodes this change gave a container, or gave to a container that had
+   * another node. Such a node met again is the same node used at a second
+   * place, not a block that was there.
+   */
+  fresh: Set<Node>;
+  /**
+   * The nodes that had a container before this change and whose container
+   * this change gave to another node: still blocks that were there, though
+   * the mapping no longer says so.
+   */
+  taken: Set<Node>;
+  /**
+   * Above zero while a node that has a container elsewhere is written into
+   * another one: that is a second place of the node, written whole, and
+   * nothing under it takes a block from another parent.
+   */
+  copying: number;
+  /** The containers that already have their place in the new document. */
+  placed: Set<ContainerID>;
+  /**
+   * Blocks to delete once every block that stays has its place. Loro cannot
+   * move a deleted node, nor one under a deleted node, back to the page.
+   */
+  doomed: Map<ContainerID, LoroTree>;
+  /** Blocks left alone under their old parent, for another parent to take. */
+  leaving: Map<ContainerID, LoroTree>;
+};
+let WRITE: TreeWrite | null = null;
+
+/**
+ * The blocks under each parent of a tree, for each mapping, as last read:
+ * reading them makes one object for each. Dropped with the ids in `CHILD_IDS`,
+ * by `forgetKids`.
+ */
+const TREE_KIDS = new WeakMap<
+  LoroNodeMapping,
+  Map<ContainerID, LoroTreeNode[]>
+>();
+
+/** The blocks under `owner` changed: read them again. */
+function forgetKids(mapping: LoroNodeMapping, owner: ContainerID): void {
+  const id = kidsIdOf(owner);
+  CHILD_IDS.get(mapping)?.delete(id);
+  TREE_KIDS.get(mapping)?.delete(id);
+}
+
+/**
+ * The blocks under a block, or under the root, in a Loro tree: what a list
+ * of children is for the rest of the binding. Blocks that are to be deleted
+ * or that another parent takes are not in it.
+ */
+export class TreeKids {
+  readonly id: ContainerID;
+  private view: LoroTreeNode[];
+
+  constructor(
+    readonly tree: LoroTree,
+    readonly parent: TreeID | undefined,
+    private readonly owner: ContainerID,
+    hide?: ReadonlySet<ContainerID>,
+    private readonly mapping?: LoroNodeMapping,
+  ) {
+    this.id = kidsIdOf(owner);
+    const all = this.raw();
+    const none =
+      (hide == null || hide.size === 0) &&
+      (WRITE == null || (WRITE.doomed.size === 0 && WRITE.leaving.size === 0));
+    this.view = none
+      ? all.slice()
+      : all.filter(
+          (node) =>
+            !(hide?.has(node.data.id) ?? false) &&
+            !(WRITE?.doomed.has(node.data.id) ?? false) &&
+            !(WRITE?.leaving.has(node.data.id) ?? false),
+        );
+  }
+
+  /** Every block under the parent, those not in the view too. */
+  raw(): LoroTreeNode[] {
+    const kept =
+      this.mapping != null ? tableOf(TREE_KIDS, this.mapping) : undefined;
+    let all = kept?.get(this.id);
+    if (all == null) {
+      all =
+        this.parent == null
+          ? this.tree.roots()
+          : this.tree.getNodeByID(this.parent)?.children() ?? [];
+      kept?.set(this.id, all);
+    }
+    return all;
+  }
+
+  private changed(): void {
+    if (this.mapping != null) {
+      TREE_KIDS.get(this.mapping)?.delete(this.id);
+    }
+  }
+
+  get length(): number {
+    return this.view.length;
+  }
+
+  get(index: number): LoroMap<LoroNodeContainerType> | undefined {
+    return this.view[index]?.data as LoroMap<LoroNodeContainerType> | undefined;
+  }
+
+  toArray(): LoroMap<LoroNodeContainerType>[] {
+    return this.view.map((node) => node.data as LoroMap<LoroNodeContainerType>);
+  }
+
+  /** The place in the tree of what is inserted at `index` of the view. */
+  private treeIndex(index: number): number | undefined {
+    if (index < this.view.length) {
+      return this.view[index].index();
+    }
+    const last = this.view[this.view.length - 1];
+    const after = last?.index();
+    return after == null ? undefined : after + 1;
+  }
+
+  insertContainer<C extends LoroMap | LoroText>(index: number, _child: C): C {
+    const node = this.tree.createNode(this.parent, this.treeIndex(index));
+    this.changed();
+    this.view.splice(index, 0, node);
+    return node.data as unknown as C;
+  }
+
+  /** A block that was elsewhere in the tree comes here, at `index` of the view. */
+  adopt(index: number, node: LoroTreeNode): void {
+    this.tree.move(node.id, this.parent, this.treeIndex(index));
+    this.changed();
+    this.view.splice(index, 0, node);
+  }
+
+  delete(index: number, count: number): void {
+    for (const node of this.view.splice(index, count)) {
+      if (WRITE != null) {
+        WRITE.doomed.set(node.data.id, this.tree);
+      } else {
+        this.tree.delete(node.id);
+        this.changed();
+      }
+    }
+  }
+}
+
+/** What holds the children of a node: a list, or the blocks of a tree. */
+export type Kids = LoroChildrenListType | TreeKids;
+
+export function isKids(value: unknown): value is Kids {
+  return value instanceof LoroList || value instanceof TreeKids;
+}
+
+/** The key under which the root keeps the tree of its blocks. */
+export const TREE_KEY = "tree";
+
+/**
+ * The tree of blocks that `container` is the data of a node of, if any. A
+ * tree of blocks is the one that the root node of an editor's document keeps
+ * under `TREE_KEY`: a map can also be the data of a node of a tree of the
+ * app's own, such as a tree of pages, and its blocks are then not nodes of
+ * that tree.
+ */
+function blockTreeAbove(container: { parent(): unknown }): LoroTree | null {
+  const above = container.parent();
+  if (!(above instanceof LoroTree)) {
+    return null;
+  }
+  const holder: unknown = above.parent();
+  if (!(holder instanceof LoroMap)) {
+    return null;
+  }
+  // The holder is a node of the editor's document: an app can keep a tree
+  // of its own under the same key of a map of its own.
+  if (typeof holder.get(NODE_NAME_KEY) !== "string") {
+    return null;
+  }
+  const kept: unknown = holder.get(TREE_KEY);
+  return kept instanceof LoroTree && kept.id === above.id ? above : null;
+}
+
+/**
+ * The tree that holds the blocks under `obj`, if they are in one: `obj` is
+ * the data of a node of that tree, or the map that holds the tree.
+ */
+function treeUnder(
+  obj: LoroMap,
+  create: boolean,
+): { tree: LoroTree; parent: TreeID | undefined } | null {
+  const above = blockTreeAbove(obj);
+  if (above != null) {
+    return { tree: above, parent: treeIdOf(obj.id) };
+  }
+  const own: unknown = obj.get(TREE_KEY);
+  if (own instanceof LoroTree) {
+    return { tree: own, parent: undefined };
+  }
+  // Only for a page with no blocks yet: one that keeps them in lists stays
+  // as it is, down to the blocks added to it.
+  if (
+    create &&
+    blockStore === "tree" &&
+    !(obj.parent() instanceof LoroList) &&
+    !(obj.get(CHILDREN_KEY) instanceof LoroList)
+  ) {
+    return {
+      tree: obj.setContainer(TREE_KEY, new LoroTree()),
+      parent: undefined,
+    };
+  }
+  return null;
+}
+
+/**
+ * The logical parent of a container: for the data of a tree node, the data
+ * of the node above it, or the map that holds the tree. Undefined for a
+ * block that is deleted.
+ */
+export function ownerOf(container: {
+  id: ContainerID;
+  parent(): unknown;
+}): LoroContainer | undefined {
+  const above = blockTreeAbove(container);
+  if (above == null) {
+    return container.parent() as LoroContainer | undefined;
+  }
+  try {
+    const id = treeIdOf(container.id);
+    if (above.isNodeDeleted(id)) {
+      return undefined;
+    }
+    const up = above.getNodeByID(id)?.parent();
+    return (up != null ? up.data : above.parent()) as LoroContainer | undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The children of a node's container, read without writing. */
+export function readKids(
+  obj: unknown,
+  blocks: boolean,
+  mapping?: LoroNodeMapping,
+): Kids | null {
+  if (!(obj instanceof LoroMap)) {
+    return null;
+  }
+  const list: unknown = obj.get(CHILDREN_KEY);
+  if (list instanceof LoroList) {
+    return list as LoroChildrenListType;
+  }
+  const under = blocks ? treeUnder(obj, false) : null;
+  return under != null
+    ? new TreeKids(under.tree, under.parent, obj.id, undefined, mapping)
+    : null;
+}
 
 export type LoroDocType = LoroDoc<{
   doc: LoroMap<LoroNodeContainerType>;
@@ -93,18 +395,457 @@ export function updateLoroToPmState(
     map.set("nodeName", node.type.name);
   }
 
-  updateLoroMap(
-    map,
-    node,
-    mapping,
-    localChangeHint(editorState, mapping, map),
-    moved,
-  );
+  const hint = localChangeHint(editorState, mapping, map);
+  if (mapping.get(map.id) !== node && treeUnder(map, true) != null) {
+    writeToTree(map, node, mapping, hint, moved);
+  } else {
+    updateLoroMap(map, node, mapping, hint, moved);
+  }
   if (isInit) {
     doc.commit({ origin: "sys:init" });
   } else {
     doc.commit({ origin: "loroSyncPlugin" });
   }
+}
+
+/**
+ * Every container that a node which had more than one was given: a node can
+ * be on the page at several places, as after a copy, with a container at
+ * each, and `WEAK_NODE_TO_LORO_CONTAINER_MAPPING` holds only the last.
+ */
+const OTHER_CONTAINERS = new WeakMap<Node, Set<ContainerID>>();
+
+/** `node` is now what the container `id` holds. */
+function rememberContainer(node: Node, id: ContainerID): void {
+  const last = WEAK_NODE_TO_LORO_CONTAINER_MAPPING.get(node);
+  if (last != null && last !== id) {
+    let all = OTHER_CONTAINERS.get(node);
+    if (all == null) {
+      all = new Set([last]);
+      OTHER_CONTAINERS.set(node, all);
+    }
+    all.add(id);
+  }
+  WEAK_NODE_TO_LORO_CONTAINER_MAPPING.set(node, id);
+}
+
+/**
+ * Whether `node` is the very node the mapping has for a live container, and
+ * which: the last one it was given if that still holds it, or else another
+ * that does and that `skip` does not refuse.
+ */
+function knownContainer(
+  node: Node,
+  mapping: LoroNodeMapping,
+  skip?: (id: ContainerID) => boolean,
+): ContainerID | undefined {
+  const id = WEAK_NODE_TO_LORO_CONTAINER_MAPPING.get(node);
+  const holds = id != null && mapping.get(id) === node;
+  if (holds && !(skip?.(id) ?? false)) {
+    return id;
+  }
+  const others = OTHER_CONTAINERS.get(node);
+  if (others != null) {
+    for (const other of others) {
+      if (mapping.get(other) === node && !(skip?.(other) ?? false)) {
+        if (!holds) {
+          // The last one it was given holds another node by now.
+          WEAK_NODE_TO_LORO_CONTAINER_MAPPING.set(node, other);
+        }
+        return other;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The same, for a container the node had before the change being written:
+ * a block that was on the page, and not a node this change wrote already.
+ */
+function knownBefore(
+  node: Node,
+  mapping: LoroNodeMapping,
+  skip?: (id: ContainerID) => boolean,
+): ContainerID | undefined {
+  return WRITE != null && WRITE.fresh.has(node)
+    ? undefined
+    : knownContainer(node, mapping, skip);
+}
+
+/**
+ * Writes the editor's document to a tree. Blocks that are still on the page
+ * as the same nodes keep their tree nodes wherever they went: they are moved,
+ * and what is no longer on the page is deleted last.
+ */
+function writeToTree(
+  map: LoroNode,
+  node: Node,
+  mapping: LoroNodeMapping,
+  hint: LocalChangeHint | null,
+  moved: ReadonlySet<Node>,
+) {
+  // Read only by a change that moves a block or wraps one: typing does not.
+  let found: Map<Node, number> | null = null;
+  const wanted = () => {
+    if (found == null) {
+      found = new Map<Node, number>();
+      collect(node, found);
+    }
+    return found;
+  };
+  const collect = (parent: Node, into: Map<Node, number>) => {
+    parent.forEach((child) => {
+      if (child.isInline) {
+        return;
+      }
+      if (knownBefore(child, mapping) != null || write.taken.has(child)) {
+        into.set(child, (into.get(child) ?? 0) + 1);
+      } else if (holdsBlocks(child)) {
+        collect(child, into);
+      }
+    });
+  };
+  const write: TreeWrite = {
+    mapping,
+    wanted,
+    fresh: new Set(),
+    taken: new Set(),
+    copying: 0,
+    placed: new Set(),
+    doomed: new Map(),
+    leaving: new Map(),
+  };
+  WRITE = write;
+  try {
+    updateLoroMap(map, node, mapping, hint, moved);
+  } finally {
+    WRITE = null;
+    for (const [id, tree] of [...write.leaving, ...write.doomed]) {
+      // A block that got its place and that the comparison then removed
+      // is no longer on the page: a node that was at two places has two
+      // containers, and the one kept is not always the one given a place.
+      if (write.placed.has(id) && !write.doomed.has(id)) {
+        continue;
+      }
+      const target = treeIdOf(id);
+      mapping.delete(id);
+      try {
+        const above = tree.getNodeByID(target)?.parent();
+        forgetKids(mapping, (above?.data ?? tree.parent()!).id);
+        if (!tree.isNodeDeleted(target)) {
+          tree.delete(target);
+        }
+      } catch {
+        // Already gone, with a block above it.
+      }
+    }
+  }
+}
+
+/** The tree node of a block that the change left as it is, if it can go under a new parent. */
+function adoptable(
+  child: Node,
+  tree: LoroTree,
+  parent: TreeID | undefined,
+): LoroTreeNode | null {
+  if (WRITE == null) {
+    return null;
+  }
+  if (WRITE.copying > 0) {
+    return null;
+  }
+  const write = WRITE;
+  // Not a block that is deleted: what was read of the blocks under a deleted
+  // one is still in the mapping.
+  const gone = (one: ContainerID): boolean => {
+    try {
+      const target = treeIdOf(one);
+      return tree.getNodeByID(target) == null || tree.isNodeDeleted(target);
+    } catch {
+      return true;
+    }
+  };
+  const id = knownBefore(
+    child,
+    write.mapping,
+    (one) => write.placed.has(one) || write.doomed.has(one) || gone(one),
+  );
+  if (id == null) {
+    return null;
+  }
+  try {
+    const target = treeIdOf(id);
+    const node = tree.getNodeByID(target);
+    if (node == null || tree.isNodeDeleted(target)) {
+      return null;
+    }
+    const above = node.parent();
+    if (above?.id === parent) {
+      return node;
+    }
+    // A node that is on the page twice, as after a copy-drag, is two blocks:
+    // the one that was there stays under its parent or goes, and the others
+    // are written new. Which of them a parent other than its own would take
+    // cannot be told.
+    if (WRITE.wanted().get(child) !== 1) {
+      return null;
+    }
+    // Nor when it is still where it was, inside a block that did not change
+    // and so was not looked into: that is a second place too.
+    for (let up = above; up != null; up = up.parent()) {
+      const known = WRITE.mapping.get(up.data.id);
+      if (known != null && !Array.isArray(known) && WRITE.wanted().has(known)) {
+        return null;
+      }
+    }
+    return node;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Before the blocks under a parent are compared with those of its node: the
+ * blocks of the node that the change left as they are come under this parent,
+ * in the order the node has them, by moves in the tree. Returns the blocks
+ * to leave alone because another parent takes them, and whether anything was
+ * moved.
+ */
+function arrangeBlocks(
+  kids: TreeKids,
+  owner: ContainerID,
+  node: Node,
+  mapping: LoroNodeMapping,
+  moved: ReadonlySet<Node>,
+  /** The node this parent was last known to equal, block for block. */
+  previous: Node | undefined,
+): { hide: Set<ContainerID>; touched: boolean } {
+  const hide = new Set<ContainerID>();
+  if (WRITE == null) {
+    return { hide, touched: false };
+  }
+  if (previous != null && previous.childCount === kids.length) {
+    // Nothing to arrange when the blocks that changed are all new nodes and
+    // none of those they replace is still on the page: typing, Enter, a
+    // deletion. Found without reading the tree.
+    const was = previous.childCount;
+    const now = node.childCount;
+    let left = 0;
+    while (
+      left < was &&
+      left < now &&
+      previous.child(left) === node.child(left)
+    ) {
+      left++;
+    }
+    let right = 0;
+    while (
+      left + right < was &&
+      left + right < now &&
+      previous.child(was - right - 1) === node.child(now - right - 1)
+    ) {
+      right++;
+    }
+    let needed = false;
+    for (let i = left; i < now - right && !needed; i++) {
+      needed = knownBefore(node.child(i), mapping) != null;
+    }
+    if (!needed && was - right > left) {
+      const wanted = WRITE.wanted();
+      for (let i = left; i < was - right && !needed; i++) {
+        needed = wanted.has(previous.child(i));
+      }
+    }
+    if (!needed) {
+      return { hide, touched: false };
+    }
+  }
+  const { tree, parent } = kids;
+  const raw = kids.raw();
+  const rawIndex = new Map<ContainerID, number>();
+  raw.forEach((child, i) => rawIndex.set(child.data.id, i));
+  // The blocks already under this parent, by the node each one is. A node
+  // that is here more than once, as after a copy, has a block for each of
+  // its places: they are given to its places in order. `adoptable` goes by
+  // the one container a node remembers, which is only the last of them.
+  const own = new Map<Node, LoroTreeNode[]>();
+  for (const child of raw) {
+    const id = child.data.id;
+    const known = mapping.get(id);
+    if (
+      known != null &&
+      !Array.isArray(known) &&
+      !WRITE.placed.has(id) &&
+      !WRITE.doomed.has(id)
+    ) {
+      const blocks = own.get(known);
+      if (blocks == null) {
+        own.set(known, [child]);
+      } else {
+        blocks.push(child);
+      }
+    }
+  }
+  // Of the blocks of a node that is here more than once, the one a place
+  // had before is the one it keeps: the places at the start and at the end
+  // that the change left as they were, found against the node this parent
+  // was last known to equal.
+  const kept = new Map<number, LoroTreeNode>();
+  if (previous != null && previous.childCount === kids.length) {
+    const byId = new Map<ContainerID, LoroTreeNode>();
+    raw.forEach((child) => byId.set(child.data.id, child));
+    const was = previous.childCount;
+    const now = node.childCount;
+    const keep = (k: number, at: number) => {
+      const child = node.child(k);
+      const blocks = own.get(child);
+      const id = kids.get(at)?.id;
+      const block = id != null ? byId.get(id) : undefined;
+      const index =
+        block != null && blocks != null ? blocks.indexOf(block) : -1;
+      if (index >= 0) {
+        blocks!.splice(index, 1);
+        kept.set(k, block!);
+        // At once, so that no other place of the node takes it.
+        WRITE!.placed.add(block!.data.id);
+      }
+    };
+    let left = 0;
+    while (
+      left < was &&
+      left < now &&
+      previous.child(left) === node.child(left)
+    ) {
+      keep(left, left);
+      left++;
+    }
+    for (
+      let right = 0;
+      left + right < was &&
+      left + right < now &&
+      previous.child(was - right - 1) === node.child(now - right - 1);
+      right++
+    ) {
+      keep(now - right - 1, was - right - 1);
+    }
+  }
+  const desired = new Set<Node>();
+  const here: { k: number; node: LoroTreeNode; child: Node }[] = [];
+  node.forEach((child, _offset, k) => {
+    desired.add(child);
+    const found =
+      kept.get(k) ?? own.get(child)?.shift() ?? adoptable(child, tree, parent);
+    if (found != null) {
+      WRITE!.placed.add(found.data.id);
+      WRITE!.leaving.delete(found.data.id);
+      here.push({ k, node: found, child });
+    }
+  });
+  for (const child of raw) {
+    const id = child.data.id;
+    const known = mapping.get(id);
+    if (
+      known != null &&
+      !Array.isArray(known) &&
+      !desired.has(known) &&
+      WRITE.wanted().has(known) &&
+      !WRITE.placed.has(id) &&
+      !WRITE.doomed.has(id)
+    ) {
+      hide.add(id);
+      WRITE.leaving.set(id, tree);
+    }
+  }
+
+  // Those already under this parent that need no move: the longest series
+  // in order, giving up a block the change moved before one it did not.
+  const pairs: [number, number][] = [];
+  for (const entry of here) {
+    const at = rawIndex.get(entry.node.data.id);
+    if (at !== undefined) {
+      pairs.push([at, entry.k]);
+    }
+  }
+  const anyMoved = pairs.some(([, k]) => moved.has(node.child(k)));
+  const stay = new Set(
+    (anyMoved
+      ? heaviestInOrder(pairs, (k) =>
+          moved.has(node.child(k)) ? 1 : pairs.length + 1,
+        )
+      : longestInOrder(pairs)
+    ).map(([, k]) => k),
+  );
+
+  let touched = hide.size > 0;
+  // The blocks under this parent as they will be compared with the node,
+  // kept in step with the moves. Those between two placed ones that have no
+  // place yet are what the comparison gives to the nodes between the two:
+  // a block that comes here goes past as many of them as there are such
+  // nodes before it, so that each still meets its node and is changed where
+  // it is, with what someone else may be adding to it.
+  const placedHere = new Set(here.map((entry) => entry.node.data.id));
+  const shown = raw.filter(
+    (child) => !hide.has(child.data.id) && !WRITE!.doomed.has(child.data.id),
+  );
+  const indexOf = (node: LoroTreeNode) =>
+    shown.findIndex((other) => other.data.id === node.data.id);
+  here.forEach((entry, i) => {
+    if (stay.has(entry.k)) {
+      return;
+    }
+    const before = i > 0 ? here[i - 1] : null;
+    const after = here.slice(i + 1).find((other) => stay.has(other.k)) ?? null;
+    const from = entry.node.parent();
+    forgetKids(mapping, (from?.data ?? tree.parent()!).id);
+    const was = indexOf(entry.node);
+    if (was >= 0) {
+      shown.splice(was, 1);
+    }
+    let at = before != null ? indexOf(before.node) : -1;
+    let until = after != null ? indexOf(after.node) : -1;
+    if (before != null && at >= 0) {
+      let gap = entry.k - before.k - 1;
+      while (
+        gap > 0 &&
+        at + 1 < shown.length &&
+        !placedHere.has(shown[at + 1].data.id)
+      ) {
+        at++;
+        gap--;
+      }
+      entry.node.moveAfter(shown[at]);
+      shown.splice(at + 1, 0, entry.node);
+    } else if (after != null && until >= 0) {
+      let gap = after.k - entry.k - 1;
+      while (
+        gap > 0 &&
+        until - 1 >= 0 &&
+        !placedHere.has(shown[until - 1].data.id)
+      ) {
+        until--;
+        gap--;
+      }
+      entry.node.moveBefore(shown[until]);
+      shown.splice(until, 0, entry.node);
+    } else {
+      // No block of this parent to go by: at the place it has in the node.
+      const to = Math.min(entry.k, shown.length);
+      const index =
+        to < shown.length
+          ? shown[to].index()
+          : shown.length > 0
+            ? (shown[shown.length - 1].index() ?? 0) + 1
+            : undefined;
+      tree.move(entry.node.id, parent, index);
+      shown.splice(to, 0, entry.node);
+    }
+    touched = true;
+  });
+  if (touched) {
+    forgetKids(mapping, owner);
+  }
+  return { hide, touched };
 }
 
 /**
@@ -184,15 +925,15 @@ const HIDDEN_CHILDREN = new WeakMap<
  * made through it keep the ids in `CHILD_IDS` in step.
  */
 export class ChildList {
-  private readonly list: LoroChildrenListType;
+  private readonly list: Kids;
   /** The indices in the list of the children not shown, in order. */
   private readonly hiddenAt: number[] = [];
 
   constructor(
-    list: LoroList,
+    list: LoroList | Kids,
     private readonly mapping: LoroNodeMapping,
   ) {
-    this.list = list as LoroChildrenListType;
+    this.list = list as Kids;
     const hidden = HIDDEN_CHILDREN.get(mapping)?.get(list.id);
     if (hidden == null) {
       return;
@@ -201,7 +942,7 @@ export class ChildList {
     // not in step: the list of a page can be long.
     let ids = CHILD_IDS.get(mapping)?.get(list.id);
     if (ids == null || ids.length !== list.length) {
-      ids = this.list.toArray().map((child) => child.id);
+      ids = (this.list.toArray() as LoroContainer[]).map((child) => child.id);
       tableOf(CHILD_IDS, mapping).set(list.id, ids);
     }
     ids.forEach((id, index) => {
@@ -242,7 +983,10 @@ export class ChildList {
   }
 
   toArray(): (LoroMap<LoroNodeContainerType> | LoroText)[] {
-    const all = this.list.toArray();
+    const all = this.list.toArray() as (
+      | LoroMap<LoroNodeContainerType>
+      | LoroText
+    )[];
     if (this.hiddenAt.length === 0) {
       return all;
     }
@@ -270,7 +1014,9 @@ export class ChildList {
 
   insertContainer<C extends LoroMap | LoroText>(index: number, child: C): C {
     const at = this.indexInList(index);
-    const made = this.list.insertContainer(at, child) as C;
+    const made = (
+      this.list as { insertContainer(at: number, child: C): C }
+    ).insertContainer(at, child);
     this.spliced(at, 0, [made.id]);
     this.shiftHidden(at, 1);
     return made;
@@ -358,7 +1104,7 @@ export function createNodeFromLoroObj(
     const attributes = getLoroMapAttributes(obj);
     const mappedChildren = createChildrenFromLoro(
       schema,
-      getLoroMapChildren(obj),
+      getLoroMapChildren(obj, holdsBlocks(type), undefined, mapping),
       mapping,
     );
     try {
@@ -413,7 +1159,7 @@ export function createNodeFromLoroObj(
 
   if (retval != null) {
     if (!Array.isArray(retval)) {
-      WEAK_NODE_TO_LORO_CONTAINER_MAPPING.set(retval, obj.id);
+      rememberContainer(retval, obj.id);
     }
     mapping.set(obj.id, retval);
   } else {
@@ -426,7 +1172,7 @@ export function createNodeFromLoroObj(
 /** The nodes for a list of children, reading from Loro only what is not known. */
 function createChildrenFromLoro(
   schema: Schema,
-  children: LoroChildrenListType,
+  children: Kids,
   mapping: LoroNodeMapping,
 ): Node[] {
   const lists = tableOf(CHILD_IDS, mapping);
@@ -475,8 +1221,8 @@ function createChildrenFromLoro(
     nodes.length = 0;
     hidden = null;
   }
-  const all = children.toArray();
-  const allIds = all.map((child) => (child as LoroContainer).id);
+  const all = children.toArray() as LoroContainer[];
+  const allIds = all.map((child) => child.id);
   lists.set(listId, allIds);
   all.forEach((child, index) =>
     add(createNodeFromLoroObj(schema, child as any, mapping), allIds[index]),
@@ -489,10 +1235,12 @@ export function createLoroChild(
   pos: number | null,
   nodeOrNodeList: Node | Node[],
   mapping: LoroNodeMapping,
+  /** In a tree: whether blocks under it may be taken from where they were. */
+  adopt = true,
 ): LoroText | LoroMap {
   return Array.isArray(nodeOrNodeList)
     ? createLoroText(parentList, pos, nodeOrNodeList, mapping)
-    : createLoroMap(parentList, pos, nodeOrNodeList, mapping);
+    : createLoroMap(parentList, pos, nodeOrNodeList, mapping, adopt);
 }
 
 export function createLoroText(
@@ -811,7 +1559,10 @@ function eqLoroObjNode(
     }
 
     const loroChildren = groupLoroChildren(
-      new ChildList(getLoroMapChildren(obj), mapping),
+      new ChildList(
+        getLoroMapChildren(obj, holdsBlocks(node), undefined, mapping),
+        mapping,
+      ),
     );
     const normalizedContent = normalizeNodeContent(node);
     return (
@@ -1001,7 +1752,10 @@ function computeChildEqualityFactor(
   // As ProseMirror has them: an empty LoroText is no child of the node, and
   // the LoroTexts of one run of text are one child.
   const loroChildren = groupLoroChildren(
-    new ChildList(getLoroMapChildren(obj), mapping),
+    new ChildList(
+      getLoroMapChildren(obj, holdsBlocks(node), undefined, mapping),
+      mapping,
+    ),
   );
   const loroChildLength = loroChildren.length;
 
@@ -1060,7 +1814,12 @@ export function createLoroMap(
   pos: number | null,
   node: Node,
   mapping: LoroNodeMapping,
+  adopt = true,
 ): LoroMap {
+  // A node that already has its container somewhere is on the page a second
+  // time: the copy is written whole, and takes nothing from the first.
+  adopt &&=
+    knownContainer(node, mapping) == null && !(WRITE?.taken.has(node) ?? false);
   const index = pos ?? parentList.length;
   const obj = parentList
     .insertContainer(index, new LoroMap())
@@ -1075,13 +1834,28 @@ export function createLoroMap(
     }
   }
 
-  const children = new ChildList(getLoroMapChildren(obj), mapping);
-  normalizeNodeContent(node).forEach((child, _i) =>
-    createLoroChild(children, null, child, mapping),
-  );
+  const kids = getLoroMapChildren(obj, holdsBlocks(node), undefined, mapping);
+  const children = new ChildList(kids, mapping);
+  normalizeNodeContent(node).forEach((child, _i) => {
+    if (adopt && kids instanceof TreeKids && !Array.isArray(child)) {
+      // A block the change left as it is, wrapped in this new one.
+      const found = adoptable(child, kids.tree, kids.parent);
+      if (found != null) {
+        WRITE!.placed.add(found.data.id);
+        WRITE!.leaving.delete(found.data.id);
+        const from = found.parent();
+        forgetKids(mapping, (from?.data ?? kids.tree.parent()!).id);
+        forgetKids(mapping, obj.id);
+        kids.adopt(kids.length, found);
+        return;
+      }
+    }
+    createLoroChild(children, null, child, mapping, adopt);
+  });
 
-  WEAK_NODE_TO_LORO_CONTAINER_MAPPING.set(node, obj.id);
+  rememberContainer(node, obj.id);
   mapping.set(obj.id, node);
+  WRITE?.fresh.add(node);
   return obj;
 }
 
@@ -1093,11 +1867,24 @@ export function updateLoroMap(
   moved: ReadonlySet<Node> = NOTHING_MOVED,
 ) {
   const previous = mapping.get(obj.id);
+  // In a tree: a node that has a container elsewhere, or had one that this
+  // change gave away, is here a second time.
+  const copy =
+    WRITE != null &&
+    previous !== node &&
+    (WRITE.taken.has(node) ||
+      (knownBefore(node, mapping) ?? obj.id) !== obj.id);
   mapping.set(obj.id, node);
-  WEAK_NODE_TO_LORO_CONTAINER_MAPPING.set(node, obj.id);
+  rememberContainer(node, obj.id);
   if (previous === node) {
     // This container already equals this very node.
     return;
+  }
+  if (WRITE != null) {
+    WRITE.fresh.add(node);
+    if (previous != null && !Array.isArray(previous)) {
+      WRITE.taken.add(previous);
+    }
   }
   // The children of a node that was completed for the schema are not those
   // of its container: compare with what Loro has.
@@ -1122,7 +1909,17 @@ export function updateLoroMap(
   }
 
   updateLoroMapAttributes(obj, node, mapping);
-  updateLoroMapChildren(obj, node, mapping, hint, known, moved);
+  if (!copy) {
+    updateLoroMapChildren(obj, node, mapping, hint, known, moved);
+    return;
+  }
+  const write = WRITE!;
+  write.copying++;
+  try {
+    updateLoroMapChildren(obj, node, mapping, hint, known, moved);
+  } finally {
+    write.copying--;
+  }
 }
 
 /**
@@ -1177,8 +1974,27 @@ export function updateLoroMapAttributes(
   }
 }
 
-export function getLoroMapChildren(obj: LoroNode): LoroChildrenListType {
-  return obj.getOrCreateContainer(CHILDREN_KEY, new LoroList());
+export function getLoroMapChildren(
+  obj: LoroNode,
+  /** Whether the node holds blocks: they can then be in a tree. */
+  blocks = false,
+  /** Blocks of a tree to leave out: see `arrangeBlocks`. */
+  hide?: ReadonlySet<ContainerID>,
+  /** The mapping that keeps what is read of a tree. */
+  mapping?: LoroNodeMapping,
+): Kids {
+  const existing: unknown = obj.get(CHILDREN_KEY);
+  if (existing instanceof LoroList) {
+    return existing as LoroChildrenListType;
+  }
+  const under = blocks ? treeUnder(obj, true) : null;
+  if (under != null) {
+    return new TreeKids(under.tree, under.parent, obj.id, hide, mapping);
+  }
+  return obj.getOrCreateContainer(
+    CHILDREN_KEY,
+    new LoroList(),
+  ) as LoroChildrenListType;
 }
 
 /** Whether `mapped` is the very node, or the very text nodes, given. */
@@ -1469,7 +2285,23 @@ export function updateLoroMapChildren(
     return;
   }
 
-  const loroChildren = new ChildList(getLoroMapChildren(obj), mapping);
+  let kids = getLoroMapChildren(obj, true, undefined, mapping);
+  if (kids instanceof TreeKids) {
+    const arranged = arrangeBlocks(
+      kids,
+      obj.id,
+      node,
+      mapping,
+      moved,
+      previous != null && !previous.inlineContent ? previous : undefined,
+    );
+    if (arranged.touched) {
+      // The blocks under this parent are no longer those of `previous`.
+      previous = undefined;
+      kids = getLoroMapChildren(obj, true, arranged.hide, mapping);
+    }
+  }
+  const loroChildren = new ChildList(kids, mapping);
   const loroChildLength = loroChildren.length;
 
   const nodeChildren = normalizeNodeContent(node);
@@ -1539,6 +2371,15 @@ export function updateLoroMapChildren(
     const was = nodeAt(loroIndex);
     if (was != null && was !== child && present.has(was)) {
       return false;
+    }
+    // Nor when this node was given a block of its own, in a tree: it keeps
+    // that one, and does not take another that happens to hold the same.
+    if (WRITE != null && !Array.isArray(child)) {
+      const write = WRITE;
+      const own = knownBefore(child, mapping, (id) => !write.placed.has(id));
+      if (own != null && own !== loroChild.id) {
+        return false;
+      }
     }
     if (
       known == null &&
@@ -1934,25 +2775,100 @@ function heaviestInOrder(
   return series;
 }
 
+/** Forget what was read of everything a container holds. */
+function forgetInside(container: unknown, mapping: LoroNodeMapping): void {
+  if (container instanceof LoroText) {
+    mapping.delete(container.id);
+    return;
+  }
+  if (container instanceof LoroList) {
+    mapping.delete(container.id);
+    CHILD_IDS.get(mapping)?.delete(container.id);
+    for (const child of container.toArray()) {
+      if (isContainer(child)) {
+        forgetInside(child, mapping);
+      }
+    }
+    return;
+  }
+  if (!(container instanceof LoroMap)) {
+    return;
+  }
+  mapping.delete(container.id);
+  forgetKids(mapping, container.id);
+  for (const value of container.values()) {
+    if (isContainer(value) && !(value instanceof LoroTree)) {
+      forgetInside(value, mapping);
+    }
+  }
+  // In a tree of blocks: the blocks under it too.
+  const under = treeUnder(container as LoroMap, false);
+  const nodes =
+    under == null
+      ? []
+      : under.parent == null
+        ? under.tree.roots()
+        : under.tree.getNodeByID(under.parent)?.children() ?? [];
+  for (const node of nodes) {
+    forgetInside(node.data, mapping);
+  }
+}
+
 export function clearChangedNodes(
   doc: LoroDocType,
   event: LoroEventBatch,
   mapping: LoroNodeMapping,
 ) {
   const lists = CHILD_IDS.get(mapping);
+  const clearAbove = (obj: LoroContainer | undefined) => {
+    let parentObj = obj != null ? ownerOf(obj) : undefined;
+    while (parentObj) {
+      mapping.delete(parentObj.id);
+      parentObj = ownerOf(parentObj);
+    }
+  };
   for (const e of event.events) {
     mapping.delete(e.target);
     // A list of children that changed is read again.
     lists?.delete(e.target);
-    const obj = doc.getContainerById(e.target);
+    const obj = doc.getContainerById(e.target) as LoroContainer | undefined;
     if (obj == null) {
       continue;
     }
-
-    let parentObj = obj.parent();
-    while (parentObj) {
-      mapping.delete(parentObj!.id);
-      parentObj = parentObj!.parent();
+    clearAbove(obj);
+    if (e.diff.type !== "tree" || !(obj instanceof LoroTree)) {
+      continue;
+    }
+    // The blocks under each parent that gained or lost one are read again.
+    const holder = obj.parent();
+    const changed = (parent: TreeID | undefined) => {
+      const data = parent != null ? obj.getNodeByID(parent)?.data : holder;
+      if (data == null) {
+        return;
+      }
+      mapping.delete(data.id);
+      forgetKids(mapping, data.id);
+      clearAbove(data as LoroContainer);
+    };
+    for (const item of e.diff.diff) {
+      // A block that is deleted and comes back in one batch, because someone
+      // else still holds it, is reported as created again, and nothing says
+      // which of its blocks left meanwhile: what is under it is read again.
+      const own = `cid:${item.target}:Map` as ContainerID;
+      forgetKids(mapping, own);
+      if (item.action === "create") {
+        mapping.delete(own);
+        // One that comes back was read before, and what changed in it while
+        // it was deleted was not reported: all of it is read again.
+        forgetInside(obj.getNodeByID(item.target)?.data, mapping);
+        changed(item.parent);
+      } else if (item.action === "delete") {
+        mapping.delete(own);
+        changed(item.oldParent);
+      } else {
+        changed(item.parent);
+        changed(item.oldParent);
+      }
     }
   }
 }
@@ -1980,13 +2896,13 @@ export function adoptEditorNodes(
     return;
   }
   mapping.set(obj.id, node);
-  WEAK_NODE_TO_LORO_CONTAINER_MAPPING.set(node, obj.id);
+  rememberContainer(node, obj.id);
   if (FILLED_NODES.has(built)) {
     markFilled(node);
   }
 
-  const list = obj.get(CHILDREN_KEY);
-  if (!(list instanceof LoroList)) {
+  const list = readKids(obj, holdsBlocks(node), mapping);
+  if (list == null) {
     return;
   }
   const children = new ChildList(list, mapping);

@@ -29,10 +29,14 @@ import {
   LoroSyncPlugin,
   LoroUndoPlugin,
   redo,
+  setBlockStore,
   undo,
   updateLoroToPmState,
 } from "../../../src";
 import type { DocJson, Harness, Seen, StartOptions } from "./harness";
+
+declare const __LORO_BLOCKS__: string;
+if (__LORO_BLOCKS__ === "tree") setBlockStore("tree");
 
 const schema = new Schema({
   nodes: {

@@ -4,7 +4,17 @@
 // Every test also checks what `Room.look` checks: screen, Loro document,
 // selection, logged errors, the same document for both, and each person's
 // cursor drawn where their caret is.
-import { bold, bothOrders, expect, li, p, page, test, ul } from "./people";
+import {
+  bold,
+  bothOrders,
+  byStore,
+  expect,
+  li,
+  p,
+  page,
+  test,
+  ul,
+} from "./people";
 
 const TWO = () => page(p("one quick brown fox"), p("second paragraph"));
 const LIST = () =>
@@ -1191,7 +1201,12 @@ test.describe("known limits: the caret after a redo that passes over a step the 
         // Wanted: "one quick brown fo", "", "|second paragraph", where the
         // Enter left the caret, as after a redo that passes over nothing.
         await room.agree("Mod+Shift+z, which passes over the deletion", {
-          A: ["one quick brown fo", "|", "second paragraph"],
+          A: byStore(
+            ["one quick brown fo", "|", "second paragraph"],
+            click
+              ? ["one quick brown fo", "", "|second paragraph"]
+              : ["one quick brown fo", "|", "second paragraph"],
+          ),
         });
       },
     );
@@ -1256,8 +1271,14 @@ test.describe("known limits: undo of a change of structure takes the other's lat
     await a.press("Mod+z");
     await room.agree("A has pressed Mod+z", {
       // Wanted: "- secBBBond item".
-      A: ["intro", "- first item", "- second item|", "- third item", "outro"],
-      B: ["intro", "- first item", "- sec|ond item", "- third item", "outro"],
+      A: byStore(
+        ["intro", "- first item", "- second item|", "- third item", "outro"],
+        ["intro", "- first item", "- secBBBond item|", "- third item", "outro"],
+      ),
+      B: byStore(
+        ["intro", "- first item", "- sec|ond item", "- third item", "outro"],
+        ["intro", "- first item", "- secBBB|ond item", "- third item", "outro"],
+      ),
     });
     await a.press("Mod+Shift+z");
     await room.agree("A has pressed Mod+Shift+z", {
@@ -1300,8 +1321,26 @@ test.describe("known limits: undo of a change of structure takes the other's lat
       await a.press("Mod+z");
       await room.agree("A has pressed Mod+z", {
         // Wanted: "- secBBBond item".
-        A: ["intro", "- first item", "- |second item", "- third item", "outro"],
-        B: ["intro", "- first item", "- sec|ond item", "- third item", "outro"],
+        A: byStore(
+          ["intro", "- first item", "- |second item", "- third item", "outro"],
+          [
+            "intro",
+            "- first item",
+            "- |secBBBond item",
+            "- third item",
+            "outro",
+          ],
+        ),
+        B: byStore(
+          ["intro", "- first item", "- sec|ond item", "- third item", "outro"],
+          [
+            "intro",
+            "- first item",
+            "- secBBB|ond item",
+            "- third item",
+            "outro",
+          ],
+        ),
       });
       await a.press("Mod+Shift+z");
       await room.agree("A has pressed Mod+Shift+z", {
@@ -1309,7 +1348,7 @@ test.describe("known limits: undo of a change of structure takes the other's lat
         A: [
           "intro",
           "- first item",
-          "  secBBB|ond item",
+          byStore("  secBBB|ond item", "  |secBBBond item"),
           "- third item",
           "outro",
         ],
@@ -1340,8 +1379,14 @@ test.describe("known limits: undo of a change of structure takes the other's lat
       await a.press("Mod+z");
       await room.agree("A has pressed Mod+z", {
         // Wanted: "midBBBdle".
-        A: ["intro", "middle|", "outro"],
-        B: ["intro", "mid|dle", "outro"],
+        A: byStore(
+          ["intro", "middle|", "outro"],
+          ["intro", "midBBBdle|", "outro"],
+        ),
+        B: byStore(
+          ["intro", "mid|dle", "outro"],
+          ["intro", "midBBB|dle", "outro"],
+        ),
       });
       await a.press("Mod+Shift+z");
       await room.agree("A has pressed Mod+Shift+z", {
@@ -1400,13 +1445,16 @@ test.describe("known limits: my undo does nothing once someone else has made the
     await a.press("Mod+z");
     await room.agree("A has pressed Mod+z", {
       // Wanted: "  - second| item".
-      A: [
-        "intro",
-        "- first item",
-        "  - secondAAA| item",
-        "- third item",
-        "outro",
-      ],
+      A: byStore(
+        [
+          "intro",
+          "- first item",
+          "  - secondAAA| item",
+          "- third item",
+          "outro",
+        ],
+        ["intro", "- first item", "  - second| item", "- third item", "outro"],
+      ),
     });
     expect((await a.see()).canUndo).toBe(false);
   });

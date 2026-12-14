@@ -20,6 +20,7 @@ import { expect, vi } from "vitest";
 
 import {
   createNodeFromLoroObj,
+  readKids,
   LoroSyncPlugin,
   loroSyncPluginKey,
   LoroUndoPlugin,
@@ -143,6 +144,8 @@ export class Replica {
    * gets a new one; every other block keeps its own, its neighbours too.
    */
   private moving: Node | null = null;
+  /** Any block may get a new container: see `dispatchMoving`. */
+  private movingAny = false;
 
   /**
    * `peer` is the Loro peer id. Loro orders what two people insert at one
@@ -194,13 +197,12 @@ export class Replica {
    * type this editor's schema does not have is not on its page.
    */
   containers(): string[] {
-    const list: unknown = this.doc.getMap("doc").get("children");
-    if (!(list instanceof LoroList)) {
+    const list = readKids(this.doc.getMap("doc"), true);
+    if (list == null) {
       return [];
     }
     const { nodes } = this.state.schema;
-    return list
-      .toArray()
+    return (list.toArray() as (LoroMap | LoroText)[])
       .filter(
         (child) =>
           !(child instanceof LoroMap) ||
@@ -226,26 +228,32 @@ export class Replica {
     if (!local) {
       return;
     }
-    const before = new Map<Node, string>();
-    previous.doc.forEach((block, _offset, index) =>
-      before.set(block, had[index] ?? ""),
-    );
+    // A node that was on the page more than once had a container at each
+    // place.
+    const before = new Map<Node, string[]>();
+    previous.doc.forEach((block, _offset, index) => {
+      const ids = before.get(block) ?? [];
+      ids.push(had[index] ?? "");
+      before.set(block, ids);
+    });
     const has = this.containers();
     const { doc } = this.view.state;
     doc.forEach((block, _offset, index) => {
-      const was = before.get(block);
-      if (was === undefined) {
+      // Nothing to keep for a block that no container backed: one added
+      // to complete a page for the schema.
+      const was = before.get(block)?.filter((id) => id !== "");
+      if (was === undefined || was.length === 0) {
         return;
       }
       // A block can be in the page more than once as the same node, as
       // after a copy-drag: one of its places keeps the container.
-      if (has.some((id, i) => id === was && doc.child(i) === block)) {
+      if (has.some((id, i) => was.includes(id) && doc.child(i) === block)) {
         this.kept++;
         return;
       }
-      if (has[index] !== was) {
+      if (!was.includes(has[index])) {
         // Loro cannot move a container: the moved block gets a new one.
-        if (block === this.moving) {
+        if (block === this.moving || this.movingAny) {
           return;
         }
         throw new Error(
@@ -364,6 +372,20 @@ export class Replica {
     }
   }
 
+  /**
+   * Dispatch a transaction that moves a block past others. In a list either
+   * the block or those it passes get new containers, and which is not
+   * checked.
+   */
+  dispatchMovingAny(tr: Transaction): void {
+    this.movingAny = true;
+    try {
+      this.dispatch(tr);
+    } finally {
+      this.movingAny = false;
+    }
+  }
+
   /** Whether there was something to undo. */
   undo(): boolean {
     // No timer is run: the command has finished when it returns.
@@ -402,8 +424,8 @@ export class Replica {
 
   /** The children of each block in Loro: the text of a LoroText, "@" for a node. */
   inside(): string[][] {
-    const list = this.doc.getMap("doc").get("children") as LoroList;
-    return list.toArray().map((block) => {
+    const list = readKids(this.doc.getMap("doc"), true)!;
+    return (list.toArray() as unknown[]).map((block) => {
       const children =
         block instanceof LoroMap ? block.get("children") : undefined;
       return children instanceof LoroList

@@ -761,6 +761,14 @@ export { expect };
  * orders what two people insert at one place by peer id, so a result can
  * depend on who has the lower one.
  */
+/**
+ * LORO_BLOCKS=tree: the page keeps blocks in a Loro tree, where a block that
+ * goes to another place stays the same block. `byStore` gives what a test
+ * expects with each store.
+ */
+export const TREE = process.env.LORO_BLOCKS === "tree";
+export const byStore = <T>(list: T, tree: T): T => (TREE ? tree : list);
+
 export const bothOrders = (
   title: string,
   body: (

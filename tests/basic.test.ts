@@ -19,6 +19,7 @@ import {
   insertLoroText,
   oneMs,
   setupLoroMap,
+  storedShape,
 } from "./utils";
 
 const examplePmContent = {
@@ -216,7 +217,9 @@ describe("updateDoc", () => {
     const loroDoc: LoroDocType = new LoroDoc();
     const mapping: LoroNodeMapping = new Map();
     updateLoroToPmState(loroDoc, mapping, editorState);
-    expect(loroDoc.toJSON()).toEqual(exampleLoroContent);
+    expect({ doc: storedShape(loroDoc.getMap("doc")) }).toEqual(
+      exampleLoroContent,
+    );
   });
 
   test("doc syncs changes correctly", () => {
@@ -230,7 +233,7 @@ describe("updateDoc", () => {
     let editorState = createEditorState(schema, pmContent);
 
     updateLoroToPmState(loroDoc, mapping, editorState);
-    expect(loroDoc.toJSON()).toEqual({
+    expect({ doc: storedShape(loroDoc.getMap("doc")) }).toEqual({
       [ROOT_DOC_KEY]: {
         nodeName: ROOT_DOC_KEY,
         attributes: {},
@@ -246,7 +249,7 @@ describe("updateDoc", () => {
     editorState = createEditorState(schema, pmContent);
 
     updateLoroToPmState(loroDoc, mapping, editorState);
-    expect(loroDoc.toJSON()).toEqual({
+    expect({ doc: storedShape(loroDoc.getMap("doc")) }).toEqual({
       [ROOT_DOC_KEY]: {
         nodeName: ROOT_DOC_KEY,
         attributes: {},
@@ -268,7 +271,7 @@ describe("updateDoc", () => {
     editorState = createEditorState(schema, pmContent);
 
     updateLoroToPmState(loroDoc, mapping, editorState);
-    expect(loroDoc.toJSON()).toEqual({
+    expect({ doc: storedShape(loroDoc.getMap("doc")) }).toEqual({
       [ROOT_DOC_KEY]: {
         nodeName: ROOT_DOC_KEY,
         attributes: {},
@@ -305,7 +308,7 @@ describe("updateDoc", () => {
     editorState = createEditorState(schema, pmContent);
 
     updateLoroToPmState(loroDoc, mapping, editorState);
-    expect(loroDoc.toJSON()).toEqual({
+    expect({ doc: storedShape(loroDoc.getMap("doc")) }).toEqual({
       [ROOT_DOC_KEY]: {
         nodeName: ROOT_DOC_KEY,
         attributes: {},
@@ -361,7 +364,7 @@ describe("updateDoc", () => {
     editorState = createEditorState(schema, pmContent);
 
     updateLoroToPmState(loroDoc, mapping, editorState);
-    expect(loroDoc.toJSON()).toEqual({
+    expect({ doc: storedShape(loroDoc.getMap("doc")) }).toEqual({
       [ROOT_DOC_KEY]: {
         nodeName: ROOT_DOC_KEY,
         attributes: {},

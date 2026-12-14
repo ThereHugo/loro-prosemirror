@@ -6,6 +6,11 @@ export {
 } from "./sync-plugin-key";
 export {
   createNodeFromLoroObj,
+  setBlockStore,
+  getBlockStore,
+  readKids,
+  TreeKids,
+  type Kids,
   updateLoroToPmState,
   ROOT_DOC_KEY,
   NODE_NAME_KEY,

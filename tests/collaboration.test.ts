@@ -34,7 +34,8 @@ import {
   settle,
   team,
 } from "./replica";
-import { loroSyncPluginKey, loroUndoPluginKey } from "../src";
+import { loroSyncPluginKey, loroUndoPluginKey, readKids } from "../src";
+import { storedShape } from "./utils";
 import {
   convertPmSelectionToCursors,
   locateCursor,
@@ -1034,7 +1035,7 @@ describe("content that the schema refuses", () => {
     return all;
   };
   const blocksInLoro = (replica: Replica) =>
-    (replica.doc.getMap("doc").toJSON() as { children: unknown[] }).children;
+    storedShape(replica.doc.getMap("doc")).children as unknown[];
 
   it("shows one empty paragraph to everyone when two people delete one of the last two blocks each, and writes it when someone types", () => {
     const [a, b, c] = three();
@@ -1175,8 +1176,8 @@ describe("content this schema cannot show", () => {
     settle([a, b]);
     a.check(where);
     b.check(where);
-    expect(a.doc.getMap("doc").toJSON(), where).toEqual(
-      b.doc.getMap("doc").toJSON(),
+    expect(storedShape(a.doc.getMap("doc")), where).toEqual(
+      storedShape(b.doc.getMap("doc")),
     );
   };
   const quiet = () => vi.spyOn(console, "error").mockImplementation(() => {});
@@ -1311,7 +1312,7 @@ describe("content this schema cannot show", () => {
         return [a, b];
       };
       const blocks = (replica: Replica) =>
-        (replica.doc.getMap("doc").get("children") as LoroList).length;
+        readKids(replica.doc.getMap("doc"), true)!.toArray().length;
 
       it("keeps a block of a type it does not have when it types in the block before it", () => {
         const errors = quiet();
@@ -2017,7 +2018,7 @@ describe("known limits", () => {
     settle([a, b]);
     const stored = () =>
       (
-        a.doc.getMap("doc").toJSON() as {
+        storedShape(a.doc.getMap("doc")) as {
           children: { nodeName: string; attributes: object }[];
         }
       ).children[0];
