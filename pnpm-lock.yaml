@@ -37,8 +37,8 @@ importers:
         specifier: ^8.57.0
         version: 8.57.1
       loro-crdt:
-        specifier: ^1.20.0
-        version: 1.20.0
+        specifier: ^1.21.1
+        version: 1.21.1
       prettier:
         specifier: ^3.2.5
         version: 3.2.5
@@ -1979,8 +1979,8 @@ packages:
   loro-crdt@1.10.2:
     resolution: {integrity: sha512-qERS9ReVQ9eT4tQsChXPvMUtLV4W8OWHJyUBW0dSksY6HGwk3AkyczkzlgBjRjVZRbU4aig6TOJqWo97xbtF2Q==}
 
-  loro-crdt@1.20.0:
-    resolution: {integrity: sha512-YRCl8AkzJlmntAoJLLbVHjAZK48YN13RwI81Fbq0ceMWuxmbg0nRxvOsafbzPjdy1T0j9d+BVcjguTkj1XYzHw==}
+  loro-crdt@1.21.1:
+    resolution: {integrity: sha512-KQ78OKgZ1JBXrmPTD5QuWowruvS14XeAcJ/I8WsQbG5sKB+PtHf3Qxi+CDbVar+5RduTAYO0dmOucaElOfnhgA==}
 
   loupe@2.3.7:
     resolution: {integrity: sha512-zSMINGVYkdpYSOBmLi0D1Uo7JU9nVdQKrHxC8eYlV+9YKK9WePqAlL7lSlorG/U2Fw1w0hTBmaa/jrQ3UbPHtA==}
@@ -4655,7 +4655,7 @@ snapshots:
 
   loro-crdt@1.10.2: {}
 
-  loro-crdt@1.20.0: {}
+  loro-crdt@1.21.1: {}
 
   loupe@2.3.7:
     dependencies:
