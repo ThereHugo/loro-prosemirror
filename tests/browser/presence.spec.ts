@@ -135,6 +135,45 @@ test.describe("the cursor of the other in marked text", () => {
     });
   });
 
+  for (const [where, spot, typed] of [
+    ["inside a text", "second para|graph", "second paraBBB{A}graph"],
+    ["at the end of a text", "second paragraph|", "second paragraphBBB{A}"],
+  ] as const) {
+    bothOrders(
+      `it is not drawn again when I type at it, ${where}`,
+      async (open) => {
+        // After each key, the cursor is found again in Loro, where the editor
+        // put it: the editor keeps the element it drew. Bound to the
+        // character after it, or to the end of the text, it goes after what
+        // B types until A's caret comes back to B.
+        const room = await open(TWO());
+        const [a, b] = room.people;
+        await a.caret(spot);
+        await room.sync();
+        await b.caret(spot);
+        await b.page.evaluate(() => {
+          const drawn = document.querySelector<HTMLElement>(
+            ".ProseMirror-loro-cursor",
+          );
+          drawn!.dataset.kept = "yes";
+        });
+        await b.type("BBB");
+        expect(await b.others(), "what B sees as B types").toEqual([
+          "one quick brown fox",
+          typed,
+        ]);
+        expect(
+          await b.page.evaluate(
+            () =>
+              document.querySelector<HTMLElement>(".ProseMirror-loro-cursor")
+                ?.dataset.kept,
+          ),
+          "the element B drew for A's cursor",
+        ).toBe("yes");
+      },
+    );
+  }
+
   bothOrders(
     "it stays on its text when I mark the text around it",
     async (open) => {

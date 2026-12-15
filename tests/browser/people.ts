@@ -667,6 +667,8 @@ export type RoomOptions = {
    * sent.
    */
   colors?: (string | null)[];
+  /** The cursor plugin before the sync plugin (see `StartOptions`). */
+  cursorsFirst?: boolean;
 };
 
 async function openRoom(
@@ -697,6 +699,7 @@ async function openRoom(
       base: snapshot,
       mergeInterval: options.mergeInterval,
       color: options.colors?.[index],
+      cursorsFirst: options.cursorsFirst,
     });
     await person.settled();
     people.push(person);
