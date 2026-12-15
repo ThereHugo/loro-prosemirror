@@ -3,7 +3,7 @@ import type { Fragment, Node } from "prosemirror-model";
 import { Selection } from "prosemirror-state";
 import type { EditorView } from "prosemirror-view";
 
-import { positionInContainer } from "./cursor/common";
+import { positionAfterBlock, positionInContainer } from "./cursor/common";
 import type { LoroDocType, LoroNodeMapping } from "./lib";
 
 // Where the caret belongs after a redo, read from what the redo changed.
@@ -87,7 +87,8 @@ export function endOfTextChange(
 /**
  * The end of the last block a redo added, as its event tells: a position
  * between blocks, or at the end of the block when it is the last of its
- * parent. Null when it added none.
+ * parent. Null when it added none. In a list of blocks that is the list's
+ * insertions, in a tree the blocks it created.
  */
 export function endOfAddedBlocks(
   event: LoroEventBatch,
@@ -97,6 +98,20 @@ export function endOfAddedBlocks(
 ): number | null {
   let end: number | null = null;
   for (const { target, diff } of event.events) {
+    if (diff.type === "tree") {
+      // Blocks in a tree: each that the redo created, or brought back.
+      for (const item of diff.diff) {
+        if (item.action !== "create") {
+          continue;
+        }
+        const block = `cid:${item.target}:Map` as ContainerID;
+        const pos = positionAfterBlock(block, doc, mapping, rootId);
+        if (pos != null) {
+          end = Math.max(end ?? 0, pos);
+        }
+      }
+      continue;
+    }
     const last = diff.type === "list" ? endOfDelta(diff.diff, false) : null;
     if (last == null) {
       continue;

@@ -57,11 +57,23 @@ const treeIdOf = (id: ContainerID): TreeID =>
 const kidsIdOf = (owner: ContainerID): ContainerID =>
   `${owner}/blocks` as ContainerID;
 
+/** Where a change took the positions of the document it was made on. */
+export type PositionMap = {
+  mapResult(pos: number, assoc?: number): { pos: number; deleted: boolean };
+};
+
 /**
  * One change being written to a tree, from the editor's document.
  */
 type TreeWrite = {
   mapping: LoroNodeMapping;
+  /**
+   * The positions, before the change, of the blocks of the page as it was,
+   * read from the document as it was: see `keepCopies`.
+   */
+  placesBefore(): Map<ContainerID, number>;
+  /** Where the change took each position, when the editor says. */
+  steps: PositionMap | undefined;
   /**
    * The blocks of the new document that are the very nodes the mapping had
    * for a container before this change: nothing in them changed. Only the
@@ -69,6 +81,8 @@ type TreeWrite = {
    * more than one after a copy.
    */
   wanted(): Map<Node, number>;
+  /** How many places a block has in the new document, at any depth. */
+  placesOf(child: Node): number;
   /**
    * The nodes this change gave a container, or gave to a container that had
    * another node. Such a node met again is the same node used at a second
@@ -96,6 +110,17 @@ type TreeWrite = {
   doomed: Map<ContainerID, LoroTree>;
   /** Blocks left alone under their old parent, for another parent to take. */
   leaving: Map<ContainerID, LoroTree>;
+  /**
+   * The blocks written new, in document order, for a node that had a block
+   * elsewhere: see `keepCopies`.
+   */
+  copies: { node: Node; id: ContainerID; tree: LoroTree }[];
+  /**
+   * The node each block held that the comparison of its parent deleted in
+   * this change: the mapping forgets it at once, and it is still in the tree
+   * until the change is written.
+   */
+  removed: Map<ContainerID, Node>;
 };
 let WRITE: TreeWrite | null = null;
 
@@ -204,8 +229,29 @@ export class TreeKids {
     this.view.splice(index, 0, node);
   }
 
+  /** Whether the block `id` is still under this parent: another may have taken it. */
+  holds(id: ContainerID): boolean {
+    try {
+      return this.tree.getNodeByID(treeIdOf(id))?.parent()?.id === this.parent;
+    } catch {
+      // A block that is deleted.
+      return true;
+    }
+  }
+
   delete(index: number, count: number): void {
     for (const node of this.view.splice(index, count)) {
+      // One that another parent took meanwhile is no longer here.
+      let here = true;
+      try {
+        here = node.parent()?.id === this.parent;
+      } catch {
+        // A block that is deleted.
+      }
+      if (!here) {
+        this.changed();
+        continue;
+      }
       if (WRITE != null) {
         WRITE.doomed.set(node.data.id, this.tree);
       } else {
@@ -382,6 +428,8 @@ export function updateLoroToPmState(
   containerId?: ContainerID,
   /** Blocks the change took from one place and put at another. */
   moved: ReadonlySet<Node> = NOTHING_MOVED,
+  /** Where the change took each position of the document before it. */
+  steps?: PositionMap,
 ) {
   const node = editorState.doc;
   const map = containerId
@@ -397,7 +445,7 @@ export function updateLoroToPmState(
 
   const hint = localChangeHint(editorState, mapping, map);
   if (mapping.get(map.id) !== node && treeUnder(map, true) != null) {
-    writeToTree(map, node, mapping, hint, moved);
+    writeToTree(map, node, mapping, hint, moved, steps);
   } else {
     updateLoroMap(map, node, mapping, hint, moved);
   }
@@ -484,9 +532,20 @@ function writeToTree(
   mapping: LoroNodeMapping,
   hint: LocalChangeHint | null,
   moved: ReadonlySet<Node>,
+  steps: PositionMap | undefined,
 ) {
+  const page = mapping.get(map.id);
+  // Where each block of a node at more than one place was, for `keepCopies`:
+  // read now, before the write changes the tree. A fork of the document
+  // made later would commit the half of the write done by then.
+  const before =
+    page != null && !Array.isArray(page) && atSeveralPlaces(page)
+      ? blockPositions(map, page, () => false)
+      : new Map<ContainerID, number>();
   // Read only by a change that moves a block or wraps one: typing does not.
   let found: Map<Node, number> | null = null;
+  // Read only for a node that has more than one block.
+  let everywhere: Map<Node, number> | null = null;
   const wanted = () => {
     if (found == null) {
       found = new Map<Node, number>();
@@ -508,19 +567,38 @@ function writeToTree(
   };
   const write: TreeWrite = {
     mapping,
+    steps,
+    placesBefore: () => before,
     wanted,
+    placesOf: (child) => {
+      if (everywhere == null) {
+        const all = new Map<Node, number>();
+        node.descendants((inner) => {
+          if (inner.isInline) {
+            return false;
+          }
+          all.set(inner, (all.get(inner) ?? 0) + 1);
+          return true;
+        });
+        everywhere = all;
+      }
+      return everywhere.get(child) ?? 0;
+    },
     fresh: new Set(),
     taken: new Set(),
     copying: 0,
     placed: new Set(),
     doomed: new Map(),
     leaving: new Map(),
+    copies: [],
+    removed: new Map(),
   };
   WRITE = write;
   try {
     updateLoroMap(map, node, mapping, hint, moved);
   } finally {
     WRITE = null;
+    keepCopies(write, map, node, mapping);
     for (const [id, tree] of [...write.leaving, ...write.doomed]) {
       // A block that got its place and that the comparison then removed
       // is no longer on the page: a node that was at two places has two
@@ -542,6 +620,313 @@ function writeToTree(
     }
   }
 }
+
+/** Whether a block node of `page` is at more than one place in it. */
+function atSeveralPlaces(page: Node): boolean {
+  const seen = new Set<Node>();
+  let twice = false;
+  page.descendants((child) => {
+    if (twice || child.isInline) {
+      return false;
+    }
+    twice = seen.has(child);
+    seen.add(child);
+    return !twice;
+  });
+  return twice;
+}
+
+/**
+ * The position before each block of a page in the editor's document, for a
+ * tree whose blocks are those of `page`, leaving out those that `skip`
+ * refuses. Where the two differ the blocks below are left out.
+ */
+function blockPositions(
+  map: LoroMap,
+  page: Node,
+  skip: (id: ContainerID) => boolean,
+): Map<ContainerID, number> {
+  const out = new Map<ContainerID, number>();
+  const { nodes } = page.type.schema;
+  const walk = (obj: LoroMap, node: Node, start: number) => {
+    if (!holdsBlocks(node)) {
+      return;
+    }
+    const kids = readKids(obj, true);
+    if (kids == null) {
+      return;
+    }
+    const shown = (kids.toArray() as unknown[]).filter(
+      (child): child is LoroMap =>
+        child instanceof LoroMap &&
+        !skip(child.id) &&
+        nodes[child.get(NODE_NAME_KEY) as string] != null,
+    );
+    if (shown.length !== node.childCount) {
+      return;
+    }
+    let pos = start;
+    node.forEach((child, _offset, index) => {
+      out.set(shown[index].id, pos);
+      walk(shown[index], child, pos + 1);
+      pos += child.nodeSize;
+    });
+  };
+  walk(map, page, 0);
+  return out;
+}
+
+/**
+ * A node that is at several places, as after a copy, is written whole at a
+ * place where no block of it was: which of its blocks a place would take
+ * cannot be told while the page is written. Once it is, the blocks of such a
+ * node that no place kept and that are about to be deleted go to those
+ * places instead, in the order they were in, and the blocks written new
+ * there are dropped. Both hold the same node, and what someone else is
+ * typing in the old one stays with it.
+ */
+function keepCopies(
+  write: TreeWrite,
+  map: LoroNode,
+  page: Node,
+  mapping: LoroNodeMapping,
+): void {
+  if (write.copies.length === 0) {
+    return;
+  }
+  // About to be deleted, itself or with a block above it.
+  const deleting = (id: ContainerID) =>
+    write.doomed.has(id) || (write.leaving.has(id) && !write.placed.has(id));
+  const going = (node: LoroTreeNode): boolean => {
+    for (
+      let up: LoroTreeNode | undefined = node;
+      up != null;
+      up = up.parent()
+    ) {
+      if (deleting(up.data.id)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const written = new Set(write.copies.map(({ id }) => id));
+  const spare = new Map<
+    Node,
+    { id: ContainerID; node: LoroTreeNode; at: number[] }[]
+  >();
+  for (const { node: copied, tree } of write.copies) {
+    if (spare.has(copied)) {
+      continue;
+    }
+    const all: { id: ContainerID; node: LoroTreeNode; at: number[] }[] = [];
+    const held = [...write.removed]
+      .filter(([one, node]) => node === copied && !written.has(one))
+      .map(([one]) => one);
+    for (const id of new Set([
+      ...containersOf(copied, mapping, (one) => written.has(one)),
+      ...held,
+    ])) {
+      try {
+        const target = treeIdOf(id);
+        const node = tree.getNodeByID(target);
+        if (node != null && !tree.isNodeDeleted(target) && going(node)) {
+          all.push({ id, node, at: placeInTree(node) });
+        }
+      } catch {
+        // Not a block of this tree, or gone with a block above it.
+      }
+    }
+    spare.set(copied, all);
+  }
+  for (const all of spare.values()) {
+    all.sort((a, b) => beforeInTree(a.at, b.at));
+  }
+  // Whether a block is deleted, or under one that is.
+  const deleted = (tree: LoroTree, node: LoroTreeNode): boolean => {
+    try {
+      for (
+        let up: LoroTreeNode | undefined = node;
+        up != null;
+        up = up.parent()
+      ) {
+        if (tree.isNodeDeleted(up.id)) {
+          return true;
+        }
+      }
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  // A spare block inside another one goes with it when that one is given a
+  // place: it is given one of its own only after, if it is still spare.
+  const spares = new Set<ContainerID>();
+  for (const all of spare.values()) {
+    for (const one of all) {
+      spares.add(one.id);
+    }
+  }
+  const outer = (node: LoroTreeNode): boolean => {
+    for (let up = node.parent(); up != null; up = up.parent()) {
+      if (spares.has(up.data.id)) {
+        return false;
+      }
+    }
+    return true;
+  };
+  // Which old block goes to which place, by where the change took the
+  // places of the node: the block of a place goes where that place now is.
+  // Needed only when the node has more than one block or place to match.
+  const chosen = new Map<ContainerID, ContainerID>();
+  const records = new Map<Node, number>();
+  for (const { node } of write.copies) {
+    records.set(node, (records.get(node) ?? 0) + 1);
+  }
+  const steps = write.steps;
+  if (
+    steps != null &&
+    [...spare].some(
+      ([node, all]) =>
+        all.length > 0 && (all.length > 1 || (records.get(node) ?? 0) > 1),
+    )
+  ) {
+    const was = write.placesBefore();
+    const now = blockPositions(map, page, deleting);
+    const taken = new Set<ContainerID>();
+    for (const { node, id } of write.copies) {
+      const at = now.get(id);
+      if (at == null) {
+        continue;
+      }
+      const match = spare.get(node)?.find((old) => {
+        const from = was.get(old.id);
+        if (from == null || taken.has(old.id)) {
+          return false;
+        }
+        const to = steps.mapResult(from, 1);
+        return !to.deleted && to.pos === at;
+      });
+      if (match != null) {
+        chosen.set(id, match.id);
+        taken.add(match.id);
+      }
+    }
+  }
+  const mine = (id: ContainerID) => (old: { id: ContainerID }) =>
+    chosen.get(id) === old.id;
+  const free = (old: { id: ContainerID }) =>
+    ![...chosen.values()].includes(old.id);
+  const done = new Set<ContainerID>();
+  const passes: ((
+    old: { id: ContainerID; node: LoroTreeNode },
+    id: ContainerID,
+  ) => boolean)[] = [
+    (old, id) => mine(id)(old) && outer(old.node),
+    (old) => free(old) && outer(old.node),
+    (old, id) => mine(id)(old),
+    (old) => free(old),
+  ];
+  for (const pass of passes) {
+    for (const { node, id, tree } of write.copies) {
+      const all = spare.get(node);
+      if (done.has(id) || all == null || all.length === 0) {
+        continue;
+      }
+      try {
+        const target = tree.getNodeByID(treeIdOf(id));
+        // Not one inside a block that was itself given an old one.
+        if (target == null || deleted(tree, target)) {
+          continue;
+        }
+        // Nor an old one that came back with a block above it.
+        const at = all.findIndex(
+          (old) => !deleted(tree, old.node) && going(old.node) && pass(old, id),
+        );
+        if (at < 0) {
+          continue;
+        }
+        const [old] = all.splice(at, 1);
+        const from = old.node.parent();
+        const to = target.parent();
+        old.node.moveBefore(target);
+        done.add(id);
+        forgetKids(mapping, (from?.data ?? tree.parent()!).id);
+        forgetKids(mapping, (to?.data ?? tree.parent()!).id);
+        forgetInside(target.data, mapping);
+        tree.delete(target.id);
+        write.doomed.delete(old.id);
+        write.leaving.delete(old.id);
+        write.placed.add(old.id);
+        mapping.set(old.id, node);
+        rememberContainer(node, old.id);
+      } catch {
+        // A block that cannot go there, as one that would be under itself.
+      }
+    }
+  }
+}
+
+/** The comparison deletes a child: the mapping forgets it. */
+function forgetDeleted(id: ContainerID, mapping: LoroNodeMapping): void {
+  const was = mapping.get(id);
+  if (WRITE != null && was != null && !Array.isArray(was)) {
+    WRITE.removed.set(id, was);
+  }
+  mapping.delete(id);
+}
+
+/** Whether this change deleted a block that held `node`. */
+const removedHolding = (node: Node): boolean => {
+  if (WRITE == null || WRITE.removed.size === 0) {
+    return false;
+  }
+  for (const held of WRITE.removed.values()) {
+    if (held === node) {
+      return true;
+    }
+  }
+  return false;
+};
+
+/**
+ * Every container the mapping has for `node` that `skip` does not refuse,
+ * the one it was last given first.
+ */
+function containersOf(
+  node: Node,
+  mapping: LoroNodeMapping,
+  skip: (id: ContainerID) => boolean,
+): ContainerID[] {
+  const out: ContainerID[] = [];
+  const last = WEAK_NODE_TO_LORO_CONTAINER_MAPPING.get(node);
+  for (const id of [
+    ...(last != null ? [last] : []),
+    ...(OTHER_CONTAINERS.get(node) ?? []),
+  ]) {
+    if (!out.includes(id) && mapping.get(id) === node && !skip(id)) {
+      out.push(id);
+    }
+  }
+  return out;
+}
+
+/** The indices of a tree node and of each node above it, from the top. */
+function placeInTree(node: LoroTreeNode): number[] {
+  const out: number[] = [];
+  for (let at: LoroTreeNode | undefined = node; at != null; at = at.parent()) {
+    out.unshift(at.index() ?? 0);
+  }
+  return out;
+}
+
+const beforeInTree = (a: number[], b: number[]): number => {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) {
+    if (a[i] !== b[i]) {
+      return a[i] - b[i];
+    }
+  }
+  return a.length - b.length;
+};
 
 /** The tree node of a block that the change left as it is, if it can go under a new parent. */
 function adoptable(
@@ -566,11 +951,9 @@ function adoptable(
       return true;
     }
   };
-  const id = knownBefore(
-    child,
-    write.mapping,
-    (one) => write.placed.has(one) || write.doomed.has(one) || gone(one),
-  );
+  const skip = (one: ContainerID) =>
+    write.placed.has(one) || write.doomed.has(one) || gone(one);
+  const id = knownBefore(child, write.mapping, skip);
   if (id == null) {
     return null;
   }
@@ -587,15 +970,15 @@ function adoptable(
     // A node that is on the page twice, as after a copy-drag, is two blocks:
     // the one that was there stays under its parent or goes, and the others
     // are written new. Which of them a parent other than its own would take
-    // cannot be told.
-    if (WRITE.wanted().get(child) !== 1) {
+    // cannot be told here; `keepCopies` gives them the blocks no place kept.
+    if (write.wanted().get(child) !== 1) {
       return null;
     }
     // Nor when it is still where it was, inside a block that did not change
     // and so was not looked into: that is a second place too.
-    for (let up = above; up != null; up = up.parent()) {
-      const known = WRITE.mapping.get(up.data.id);
-      if (known != null && !Array.isArray(known) && WRITE.wanted().has(known)) {
+    for (let up = node.parent(); up != null; up = up.parent()) {
+      const known = write.mapping.get(up.data.id);
+      if (known != null && !Array.isArray(known) && write.wanted().has(known)) {
         return null;
       }
     }
@@ -730,6 +1113,24 @@ function arrangeBlocks(
       keep(now - right - 1, was - right - 1);
     }
   }
+  // A node with more blocks than places, as when one of its copies was
+  // changed: its other places keep theirs, so this one is not left for
+  // another parent to take, and is compared here with what replaced it.
+  const write = WRITE;
+  const surplus = (known: Node): boolean => {
+    const live = containersOf(known, mapping, (one) => {
+      if (write.doomed.has(one)) {
+        return true;
+      }
+      try {
+        const target = treeIdOf(one);
+        return tree.getNodeByID(target) == null || tree.isNodeDeleted(target);
+      } catch {
+        return true;
+      }
+    });
+    return live.length > 1 && write.placesOf(known) < live.length;
+  };
   const desired = new Set<Node>();
   const here: { k: number; node: LoroTreeNode; child: Node }[] = [];
   node.forEach((child, _offset, k) => {
@@ -751,7 +1152,8 @@ function arrangeBlocks(
       !desired.has(known) &&
       WRITE.wanted().has(known) &&
       !WRITE.placed.has(id) &&
-      !WRITE.doomed.has(id)
+      !WRITE.doomed.has(id) &&
+      !surplus(known)
     ) {
       hide.add(id);
       WRITE.leaving.set(id, tree);
@@ -954,6 +1356,11 @@ export class ChildList {
 
   get length(): number {
     return this.list.length - this.hiddenAt.length;
+  }
+
+  /** Whether the child `id` is still in this list: see `TreeKids.holds`. */
+  holds(id: ContainerID): boolean {
+    return !(this.list instanceof TreeKids) || this.list.holds(id);
   }
 
   /** The index in the list of what is at `index` here, or is inserted there. */
@@ -1818,13 +2225,23 @@ export function createLoroMap(
 ): LoroMap {
   // A node that already has its container somewhere is on the page a second
   // time: the copy is written whole, and takes nothing from the first.
-  adopt &&=
-    knownContainer(node, mapping) == null && !(WRITE?.taken.has(node) ?? false);
+  const elsewhere =
+    knownContainer(node, mapping) != null ||
+    (WRITE?.taken.has(node) ?? false) ||
+    removedHolding(node);
+  adopt &&= !elsewhere;
   const index = pos ?? parentList.length;
   const obj = parentList
     .insertContainer(index, new LoroMap())
     .getAttached()! as LoroNode;
 
+  if (elsewhere && WRITE != null) {
+    // Before the blocks under it: a block comes before those it holds.
+    const tree = blockTreeAbove(obj);
+    if (tree != null) {
+      WRITE.copies.push({ node, id: obj.id, tree });
+    }
+  }
   obj.set("nodeName", node.type.name);
 
   const attrs = getLoroMapAttributes(obj);
@@ -2189,7 +2606,7 @@ function updateInlineChildren(
       for (let k = 0; k < count; k++) {
         const child = removed[j + k].child;
         if (isContainer(child)) {
-          mapping.delete((child as LoroContainer).id);
+          forgetDeleted((child as LoroContainer).id, mapping);
         }
       }
       loroChildren.delete(removed[j].index, count);
@@ -2587,8 +3004,8 @@ export function updateLoroMapChildren(
         nodeLeft += 1;
       } else {
         // recreate the element at left
-        if (isContainer(leftLoro)) {
-          mapping.delete(leftLoro.id);
+        if (isContainer(leftLoro) && loroChildren.holds(leftLoro.id)) {
+          forgetDeleted(leftLoro.id, mapping);
         }
         // The new one first: a child the editor does not show that follows
         // the old one then stays after the new one.
@@ -2616,8 +3033,12 @@ export function updateLoroMapChildren(
         if (next instanceof LoroText) {
           break;
         }
-        if (isContainer(next)) {
-          mapping.delete((next as LoroContainer).id);
+        // One that another parent took meanwhile keeps its node.
+        if (
+          isContainer(next) &&
+          loroChildren.holds((next as LoroContainer).id)
+        ) {
+          forgetDeleted((next as LoroContainer).id, mapping);
         }
         count += 1;
       }
@@ -2866,10 +3287,24 @@ export function clearChangedNodes(
         mapping.delete(own);
         changed(item.oldParent);
       } else {
+        // One that comes from under a deleted block, as `rescueBlocks`
+        // moves it, comes back as well.
+        if (item.oldParent != null && deletedNode(obj, item.oldParent)) {
+          mapping.delete(own);
+          forgetInside(obj.getNodeByID(item.target)?.data, mapping);
+        }
         changed(item.parent);
         changed(item.oldParent);
       }
     }
+  }
+}
+
+function deletedNode(tree: LoroTree, id: TreeID): boolean {
+  try {
+    return tree.isNodeDeleted(id);
+  } catch {
+    return false;
   }
 }
 

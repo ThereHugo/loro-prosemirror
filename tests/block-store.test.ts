@@ -29,6 +29,7 @@ import {
   type LoroNodeMapping,
 } from "../src/lib";
 import { WEAK_NODE_TO_LORO_CONTAINER_MAPPING } from "../src/lib";
+import { RESCUE_ORIGIN, rescueBlocks } from "../src/rescue";
 import {
   connect,
   item,
@@ -203,18 +204,6 @@ describe.each(orders)("a block and a list (peers %s and %s)", (pa, pb) => {
     }
   });
 
-  it("says what is left when one indents an item under another that the other deletes at the same moment", () => {
-    const [a, b] = pair(pa, pb);
-    a.fill(list("alpha", "bravo", "charlie"));
-    settle([a, b]);
-    expect(run(a, "bravo", sinkListItem(listItem))).toBe(true);
-    // b deletes the whole first item.
-    const first = b.state.doc.child(0).child(0);
-    b.dispatch(b.state.tr.delete(1, 1 + first.nodeSize));
-    agree([a, b], "indented under a deleted item");
-    console.info(`INDENT UNDER DELETED (${getBlockStore()}): ${outline(a)}`);
-  });
-
   it("keeps the sub-item that one adds under an item while the other indents that item", () => {
     const [a, b] = pair(pa, pb);
     a.fill(
@@ -233,6 +222,496 @@ describe.each(orders)("a block and a list (peers %s and %s)", (pa, pb) => {
     if (tree) {
       expect(outline(a)).toContain("--top | ---sub1 | ---sub2");
     }
+  });
+});
+
+// A block that one puts or adds under another while the other deletes that
+// other. Loro deletes a node with what is under it; in a tree the binding
+// puts such a block back where the deleted one was. In lists it is lost.
+describe.each(orders)(
+  "a block left under one the other deletes at the same moment (peers %s and %s)",
+  (pa, pb) => {
+    /**
+     * Puts `replica`'s clock ahead, so that its next change is the later of
+     * two at the same moment and it is the one to put a block back. Its
+     * changes are kept out of the editor and of undo, as the rescue's are.
+     */
+    const ahead = (replica: Replica, ticks = 5) => {
+      for (let i = 0; i < ticks; i++) {
+        (replica.doc as LoroDoc).getMap("clock").set("tick", i);
+        replica.doc.commit({ origin: `${RESCUE_ORIGIN}:clock` });
+      }
+    };
+
+    /** b deletes the item that reads `text`, with all it holds. */
+    const deleteItem = (replica: Replica, text: string) => {
+      const { pos } = find(replica, text);
+      const $pos = replica.state.doc.resolve(pos);
+      const depth = $pos.depth - 1;
+      replica.dispatch(
+        replica.state.tr.delete($pos.before(depth), $pos.after(depth)),
+      );
+    };
+
+    it("puts back an item indented under the item the other deletes", () => {
+      const [a, b] = pair(pa, pb);
+      a.fill(list("alpha", "bravo", "charlie"));
+      settle([a, b]);
+      expect(run(a, "bravo", sinkListItem(listItem))).toBe(true);
+      deleteItem(b, "alpha");
+      agree([a, b], "indented under a deleted item");
+      expect(outline(a)).toBe(tree ? "-bravo | -charlie" : "-charlie");
+    });
+
+    it("puts back two items indented under the item the other deletes, in their order", () => {
+      const [a, b] = pair(pa, pb);
+      a.fill(list("alpha", "bravo", "charlie", "delta"));
+      settle([a, b]);
+      a.dispatch(
+        a.state.tr.setSelection(
+          TextSelection.create(
+            a.state.doc,
+            find(a, "bravo").pos,
+            find(a, "charlie").pos,
+          ),
+        ),
+      );
+      expect(sinkListItem(listItem)(a.state, (tr) => a.dispatch(tr))).toBe(
+        true,
+      );
+      expect(outline(a)).toBe("-alpha | --bravo | --charlie | -delta");
+      deleteItem(b, "alpha");
+      agree([a, b], "both indented under a deleted item");
+      expect(outline(a)).toBe(tree ? "-bravo | -charlie | -delta" : "-delta");
+    });
+
+    it("puts back an item indented under one the other deleted, when both changes reach a page that no editor had open", () => {
+      const [a, b] = pair(pa, pb);
+      a.fill(list("alpha", "bravo", "charlie"));
+      settle([a, b]);
+      expect(run(a, "bravo", sinkListItem(listItem))).toBe(true);
+      deleteItem(b, "alpha");
+      // Both leave; what each wrote is stored together.
+      const stored = new LoroDoc();
+      stored.import(a.doc.export({ mode: "snapshot" }));
+      stored.import(b.doc.export({ mode: "update" }));
+      const c = new Replica("c", 13n, {
+        from: stored.export({ mode: "snapshot" }),
+      });
+      expect(outline(c)).toBe(tree ? "-bravo | -charlie" : "-charlie");
+      c.check("opened");
+    });
+
+    it("keeps what one types in it", () => {
+      const [a, b] = pair(pa, pb);
+      a.fill(list("alpha", "bravo", "charlie"));
+      settle([a, b]);
+      expect(run(a, "bravo", sinkListItem(listItem))).toBe(true);
+      typeIn(a, "bravo", "-A");
+      deleteItem(b, "alpha");
+      agree([a, b], "typed in, under a deleted item");
+      expect(outline(a)).toBe(tree ? "-bravo-A | -charlie" : "-charlie");
+    });
+
+    it("shows what was typed in a block while it was left under a deleted one, once someone else puts it back", () => {
+      const [a, b] = pair(pa, pb);
+      a.fill(list("alpha", "bravo", "charlie"));
+      settle([a, b]);
+      ahead(a);
+      expect(run(a, "bravo", sinkListItem(listItem))).toBe(true);
+      deleteItem(b, "alpha");
+      // b cannot be edited, and puts nothing back.
+      (b.view as { editable?: boolean }).editable = false;
+      b.receive(a, 99);
+      expect(b.text).toBe("charlie");
+      typeIn(a, "bravo", "-A");
+      b.receive(a, 99);
+      a.receive(b, 99);
+      b.receive(a, 99);
+      (b.view as { editable?: boolean }).editable = true;
+      agree([a, b], "put back by a");
+      expect(outline(b)).toBe(tree ? "-bravo-A | -charlie" : "-charlie");
+    });
+
+    // The list puts nothing back.
+    it.skipIf(!tree)(
+      "puts a block back once, by one of the two, so that a third does not bring it back after it is deleted",
+      () => {
+        const [a, b] = pair(pa, pb);
+        const c = new Replica("c", 13n);
+        connect([a, b, c]);
+        a.fill(list("alpha", "bravo", "charlie"));
+        settle([a, b, c]);
+        // c's clock runs ahead of the others', and its typing waits.
+        ahead(c);
+        typeIn(c, "charlie", "!");
+        const typed = [a, b].map((to) => c.outbox.get(to)!.splice(0));
+        ahead(b);
+        expect(run(a, "bravo", sinkListItem(listItem))).toBe(true);
+        deleteItem(b, "alpha");
+        // b puts bravo back, then deletes it.
+        b.receive(a, 99);
+        expect(outline(b)).toBe("-bravo | -charlie");
+        deleteItem(b, "bravo");
+        // c sees the indent and the first deletion before the rest.
+        c.receive(a, 99);
+        c.receive(b, 6);
+        expect(outline(c)).toBe("-charlie!");
+        [a, b].forEach((to, i) => c.outbox.get(to)!.unshift(...typed[i]));
+        agree([a, b, c], "after all");
+        expect(outline(a)).toBe("-charlie!");
+      },
+    );
+
+    // A known limit: with three people, two can each be the one to put a
+    // block back, as each judges by what it has seen; the second put-back
+    // then wins over what was done to the block after the first.
+    it.skipIf(!tree)(
+      "known limit: puts a block back twice when a third person moved it inside the deleted item, and the second wins over its deletion",
+      () => {
+        const [a, b] = pair(pa, pb);
+        const c = new Replica("c", 13n);
+        connect([a, b, c]);
+        a.fill(
+          schema.node("bulletList", null, [
+            schema.node("listItem", null, [p("alpha"), list("s1")]),
+            item("bravo"),
+            item("charlie"),
+          ]),
+        );
+        settle([a, b, c]);
+        ahead(a);
+        expect(run(a, "bravo", sinkListItem(listItem))).toBe(true);
+        // c moves "bravo" above "s1", inside the item b deletes.
+        c.receive(a, 99);
+        const $b = c.state.doc.resolve(find(c, "bravo").pos);
+        const moving = $b.node($b.depth - 1);
+        const from = $b.before($b.depth - 1);
+        const tr = c.state.tr.delete(from, from + moving.nodeSize);
+        tr.insert(find(c, "s1").pos - 2, moving);
+        c.dispatchMoving(moving, tr);
+        ahead(c, 50);
+        deleteItem(b, "alpha");
+        a.receive(b, 99);
+        expect(outline(a)).toBe("-bravo | -charlie");
+        deleteItem(a, "bravo");
+        c.receive(b, 99);
+        agree([a, b, c], "after all");
+        // Wanted: "-charlie".
+        expect(outline(a)).toBe("-bravo | -charlie");
+      },
+    );
+
+    it.skipIf(!tree)(
+      "puts back a block that an import left under a deleted one with no event, at the next change in the editor of the one to do it",
+      () => {
+        const [a, b] = pair(pa, pb);
+        const c = new Replica("c", 13n);
+        connect([a, b, c]);
+        a.fill(p("intro"), list("alpha"), p("end"));
+        settle([a, b, c]);
+        expect(run(b, "alpha", splitListItem(listItem))).toBe(true);
+        b.type("bravo");
+        // Only c hears of "bravo".
+        c.receive(b, 99);
+        ahead(a, 10);
+        // a deletes the list.
+        const at = a.state.doc.child(0).nodeSize;
+        a.dispatch(a.state.tr.delete(at, at + a.state.doc.child(1).nodeSize));
+        ahead(b, 300);
+        deleteItem(b, "bravo");
+        // c adds a sub-item under "bravo", last of all.
+        ahead(c, 600);
+        expect(run(c, "bravo", splitListItem(listItem))).toBe(true);
+        c.type("charlie");
+        expect(run(c, "charlie", sinkListItem(listItem))).toBe(true);
+        c.receive(a, 99);
+        c.receive(b, 99);
+        settle([a, b, c]);
+        // What reached a showed nothing; its next change looks again.
+        for (const one of [a, b, c]) {
+          one.caretAt(1);
+        }
+        agree([a, b, c], "after a change in each editor");
+        expect(outline(a)).toContain("charlie");
+      },
+    );
+
+    it("puts back a sub-item added under the item the other deletes, and not those that were there", () => {
+      const [a, b] = pair(pa, pb);
+      a.fill(
+        schema.node("bulletList", null, [
+          schema.node("listItem", null, [p("alpha"), list("sub1")]),
+          item("bravo"),
+        ]),
+      );
+      settle([a, b]);
+      expect(run(a, "sub1", splitListItem(listItem))).toBe(true);
+      a.type("sub2");
+      deleteItem(b, "alpha");
+      agree([a, b], "added under a deleted item");
+      expect(outline(a)).toBe(tree ? "-sub2 | -bravo" : "-bravo");
+    });
+
+    it("puts back sub-items added under two items the other deletes", () => {
+      const [a, b] = pair(pa, pb);
+      const holding = (text: string, sub: string) =>
+        schema.node("listItem", null, [p(text), list(sub)]);
+      a.fill(
+        schema.node("bulletList", null, [
+          holding("alpha", "a1"),
+          item("bravo"),
+          holding("charlie", "c1"),
+        ]),
+      );
+      settle([a, b]);
+      for (const [sub, more] of [
+        ["a1", "a2"],
+        ["c1", "c2"],
+      ]) {
+        expect(run(a, sub, splitListItem(listItem))).toBe(true);
+        a.type(more);
+      }
+      deleteItem(b, "charlie");
+      deleteItem(b, "alpha");
+      // b gets both at once.
+      b.receive(a, 99);
+      agree([a, b], "added under two deleted items");
+      expect(outline(a)).toBe(tree ? "-a2 | -bravo | -c2" : "-bravo");
+    });
+
+    it("puts back a sub-item added two levels under the item the other deletes", () => {
+      const [a, b] = pair(pa, pb);
+      a.fill(
+        schema.node("bulletList", null, [
+          schema.node("listItem", null, [
+            p("alpha"),
+            schema.node("bulletList", null, [
+              schema.node("listItem", null, [p("mid"), list("deep1")]),
+            ]),
+          ]),
+          item("bravo"),
+        ]),
+      );
+      settle([a, b]);
+      expect(run(a, "deep1", splitListItem(listItem))).toBe(true);
+      a.type("deep2");
+      deleteItem(b, "alpha");
+      agree([a, b], "added two levels under a deleted item");
+      expect(outline(a)).toBe(tree ? "-deep2 | -bravo" : "-bravo");
+    });
+
+    it("puts back a sub-item added under an item the other deletes, and then the list it was in, where that list was", () => {
+      const [a, b] = pair(pa, pb);
+      a.fill(
+        p("intro"),
+        schema.node("bulletList", null, [
+          schema.node("listItem", null, [p("alpha"), list("sub1")]),
+          item("bravo"),
+        ]),
+        p("outro"),
+      );
+      settle([a, b]);
+      expect(run(a, "sub1", splitListItem(listItem))).toBe(true);
+      a.type("sub2");
+      deleteItem(b, "alpha");
+      const at = find(b, "bravo").pos - 3;
+      b.dispatch(b.state.tr.delete(at, at + b.state.doc.child(1).nodeSize));
+      expect(b.text).toBe("intro\noutro");
+      agree([a, b], "added under a deleted item of a deleted list");
+      // An item is not a block of the page: its paragraph is.
+      expect(outline(a)).toBe(tree ? "intro | sub2 | outro" : "intro | outro");
+    });
+
+    it("does not put back an item that one only moves inside the list the other deletes", () => {
+      const [a, b] = pair(pa, pb);
+      a.fill(p("intro"), list("alpha", "bravo", "charlie"), p("end"));
+      settle([a, b]);
+      // a moves "charlie" above "alpha", b deletes the list.
+      const $c = a.state.doc.resolve(find(a, "charlie").pos);
+      const moving = $c.node($c.depth - 1);
+      const from = $c.before($c.depth - 1);
+      const tr = a.state.tr.delete(from, from + moving.nodeSize);
+      tr.insert(find(a, "alpha").pos - 2, moving);
+      a.dispatchMoving(moving, tr);
+      expect(outline(a)).toBe("intro | -charlie | -alpha | -bravo | end");
+      const at = b.state.doc.child(0).nodeSize;
+      b.dispatch(b.state.tr.delete(at, at + b.state.doc.child(1).nodeSize));
+      agree([a, b], "moved inside a deleted list");
+      expect(outline(a)).toBe("intro | end");
+    });
+
+    it("reads the page as it was before a deletion once, however often it looks for blocks to put back", () => {
+      const [a, b] = pair(pa, pb);
+      a.fill(p("intro"), list("alpha", "bravo", "charlie"), p("end"));
+      settle([a, b]);
+      const $c = a.state.doc.resolve(find(a, "charlie").pos);
+      const moving = $c.node($c.depth - 1);
+      const from = $c.before($c.depth - 1);
+      const tr = a.state.tr.delete(from, from + moving.nodeSize);
+      tr.insert(find(a, "alpha").pos - 2, moving);
+      a.dispatchMoving(moving, tr);
+      const at = b.state.doc.child(0).nodeSize;
+      b.dispatch(b.state.tr.delete(at, at + b.state.doc.child(1).nodeSize));
+      agree([a, b], "moved inside a deleted list");
+      if (!tree) {
+        return;
+      }
+      const blocks = (a.doc as LoroDoc).getMap("doc").get("tree");
+      if (!(blocks instanceof LoroTree)) {
+        throw new Error("no tree");
+      }
+      const forks = vi.spyOn(LoroDoc.prototype, "forkAt");
+      try {
+        // As each new editor on the page does.
+        expect(rescueBlocks(a.doc, blocks, "all", () => true)).toBe(false);
+        const first = forks.mock.calls.length;
+        expect(rescueBlocks(a.doc, blocks, "all", () => true)).toBe(false);
+        expect(forks.mock.calls.length).toBe(first);
+      } finally {
+        forks.mockRestore();
+      }
+    });
+
+    it("does not put back an item that one only indents inside the list the other deletes", () => {
+      const [a, b] = pair(pa, pb);
+      a.fill(p("intro"), list("alpha", "bravo", "charlie"), p("end"));
+      settle([a, b]);
+      expect(run(a, "bravo", sinkListItem(listItem))).toBe(true);
+      const at = b.state.doc.child(0).nodeSize;
+      b.dispatch(b.state.tr.delete(at, at + b.state.doc.child(1).nodeSize));
+      agree([a, b], "indented inside a deleted list");
+      expect(outline(a)).toBe("intro | end");
+    });
+
+    it("does not put back items that one only outdents inside the list the other deletes", () => {
+      const [a, b] = pair(pa, pb);
+      a.fill(
+        p("intro"),
+        schema.node("bulletList", null, [
+          schema.node("listItem", null, [p("alpha"), list("s1", "s2", "s3")]),
+        ]),
+        p("end"),
+      );
+      settle([a, b]);
+      expect(run(a, "s2", liftListItem(listItem))).toBe(true);
+      expect(outline(a)).toBe("intro | -alpha | --s1 | -s2 | --s3 | end");
+      const at = b.state.doc.child(0).nodeSize;
+      b.dispatch(b.state.tr.delete(at, at + b.state.doc.child(1).nodeSize));
+      agree([a, b], "outdented inside a deleted list");
+      expect(outline(a)).toBe("intro | end");
+    });
+
+    it("puts a paragraph that one moves into the item the other deletes after the list, where the schema takes it", () => {
+      const [a, b] = pair(pa, pb);
+      a.fill(list("zero", "alpha"), p("bravo"), p("end"));
+      settle([a, b]);
+      // a moves "bravo" into the item "alpha", after its paragraph.
+      const moving = find(a, "bravo");
+      const from = moving.pos - 1;
+      const into = find(a, "alpha");
+      const tr = a.state.tr.delete(from, from + moving.node.nodeSize);
+      tr.insert(into.pos + into.node.nodeSize - 1, moving.node);
+      a.dispatchMoving(moving.node, tr);
+      expect(outline(a)).toBe("-zero | -alpha | -bravo | end");
+      deleteItem(b, "alpha");
+      agree([a, b], "moved into a deleted item");
+      expect(outline(a)).toBe(tree ? "-zero | bravo | end" : "-zero | end");
+    });
+
+    it("does not put back a sub-item that one only moves inside the item the other deletes", () => {
+      const [a, b] = pair(pa, pb);
+      a.fill(
+        schema.node("bulletList", null, [
+          schema.node("listItem", null, [p("alpha"), list("sub1", "sub2")]),
+          item("bravo"),
+        ]),
+      );
+      settle([a, b]);
+      const $s = a.state.doc.resolve(find(a, "sub2").pos);
+      const moving = $s.node($s.depth - 1);
+      const from = $s.before($s.depth - 1);
+      const tr = a.state.tr.delete(from, from + moving.nodeSize);
+      tr.insert(find(a, "sub1").pos - 2, moving);
+      a.dispatchMoving(moving, tr);
+      expect(outline(a)).toBe("-alpha | --sub2 | --sub1 | -bravo");
+      deleteItem(b, "alpha");
+      agree([a, b], "moved inside a deleted item");
+      expect(outline(a)).toBe("-bravo");
+    });
+
+    it("keeps a paragraph that one takes out of a list the other deletes", () => {
+      const [a, b] = pair(pa, pb);
+      a.fill(p("alpha"), list("bravo", "charlie"), p("delta"));
+      settle([a, b]);
+      // a takes "charlie" out of the list, b deletes the list.
+      expect(run(a, "charlie", liftListItem(listItem))).toBe(true);
+      const at = find(b, "bravo").pos - 3;
+      b.dispatch(b.state.tr.delete(at, at + b.state.doc.child(1).nodeSize));
+      agree([a, b], "lifted out of a deleted list");
+      expect(outline(a)).toBe("alpha | charlie | delta");
+    });
+
+    it("leaves the one who deleted an undo that brings back the deleted item, and leaves the block put back", () => {
+      const [a, b] = pair(pa, pb);
+      a.fill(list("alpha", "bravo", "charlie"));
+      settle([a, b]);
+      expect(run(a, "bravo", sinkListItem(listItem))).toBe(true);
+      ahead(b);
+      deleteItem(b, "alpha");
+      // b is the one to put the item back.
+      b.receive(a, 99);
+      expect(b.undo()).toBe(true);
+      expect(b.undo()).toBe(false);
+      agree([a, b], "after the undo");
+      expect(outline(a)).toBe(
+        tree ? "-bravo | -alpha | -charlie" : "-alpha | -charlie",
+      );
+    });
+  },
+);
+
+describe("putting blocks back in a document with two pages", () => {
+  it("looks at each page's new operations, whichever page looked first", () => {
+    const a = new LoroDoc();
+    a.setPeerId(11n);
+    const pages = ["p1", "p2"].map((name) =>
+      a.getMap(name).setContainer("tree", new LoroTree()),
+    );
+    const ids = pages.map((page) => [
+      page.createNode().id,
+      page.createNode().id,
+    ]);
+    a.commit();
+    const b = new LoroDoc();
+    b.setPeerId(12n);
+    b.import(a.export({ mode: "snapshot" }));
+    const theirs = ["p1", "p2"].map(
+      (name) => b.getMap(name).get("tree") as LoroTree,
+    );
+    // An editor opens on each page.
+    for (const page of theirs) {
+      rescueBlocks(b, page, "all", () => true);
+    }
+    // a puts the second block under the first in both pages; b deletes the
+    // first in both, later.
+    pages.forEach((page, i) => page.move(ids[i][1], ids[i][0]));
+    a.commit();
+    for (let i = 0; i < 5; i++) {
+      b.getMap("clock").set("tick", i);
+      b.commit();
+    }
+    theirs.forEach((page, i) => page.delete(ids[i][0]));
+    b.commit();
+    b.import(a.export({ mode: "update" }));
+    // Each editor looks at what came in.
+    for (const page of theirs) {
+      expect(rescueBlocks(b, page, "new", () => true)).toBe(true);
+    }
+    b.commit();
+    theirs.forEach((page, i) =>
+      expect(page.isNodeDeleted(ids[i][1])).toBe(false),
+    );
   });
 });
 
@@ -721,6 +1200,154 @@ describe("a node that was at two places", () => {
     a.dispatch(a.state.tr.insert(inItem, last));
     agree([a, b], "a list inside its own item");
     expect(outline(a)).toBe("x | -tw | -tw | --tw");
+  });
+});
+
+// A node at several places that all change parent at once, or one of its
+// places that changes: found by the random sessions once they checked the
+// blocks inside lists for their containers.
+describe.each(orders)("copies of a block (peers %s and %s)", (pa, pb) => {
+  const start = (...blocks: Node[]): [Replica, Replica] => {
+    const [a, b] = pair(pa, pb);
+    a.fill(...blocks);
+    settle([a, b]);
+    return [a, b];
+  };
+  /** The textblock that reads `text`, the `nth` one in the page. */
+  const nth = (replica: Replica, text: string, n: number) => {
+    const found: { node: Node; pos: number }[] = [];
+    replica.state.doc.descendants((node, pos) => {
+      if (node.isTextblock && node.textContent === text) {
+        found.push({ node, pos: pos + 1 });
+      }
+      return true;
+    });
+    return found[n];
+  };
+  const typeAt = (replica: Replica, text: string, n: number, more: string) => {
+    const { node, pos } = nth(replica, text, n);
+    replica.caretAt(pos + node.content.size);
+    replica.type(more);
+  };
+
+  it("keeps what one types in a copy of a sub-list while the other wraps the item that holds both copies", () => {
+    const sub = bulletList.create(null, [item("sub")]);
+    const holder = listItem.create(null, [p("holder"), sub, sub]);
+    const [a, b] = start(bulletList.create(null, [item("first"), holder]));
+    expect(run(a, "holder", wrapInList(bulletList))).toBe(true);
+    typeAt(b, "sub", 0, "!");
+    agree([a, b], "wrapped and typed");
+    // In plain lists the copies were created again under the new item: the
+    // typing went with the old ones.
+    expect(outline(a)).toBe(
+      `-first | --holder | ---sub${tree ? "!" : ""} | ---sub`,
+    );
+  });
+
+  it("keeps what one types in a copy of a block while the other takes out the item that holds both copies", () => {
+    const twice = p("twice");
+    const [a, b] = start(
+      p("top"),
+      bulletList.create(null, [
+        listItem.create(null, [twice, p("mid"), twice]),
+      ]),
+    );
+    expect(run(a, "mid", liftListItem(listItem))).toBe(true);
+    typeAt(b, "twice", 1, "!");
+    agree([a, b], "taken out and typed");
+    expect(outline(a)).toBe(`top | twice | mid | twice${tree ? "!" : ""}`);
+  });
+
+  it("keeps what one types in a copy of a sub-list inside an item while the other types in that same copy", () => {
+    const sub = bulletList.create(null, [item("sub")]);
+    const [a, b] = start(
+      bulletList.create(null, [listItem.create(null, [p("holder"), sub])]),
+      sub,
+      sub,
+    );
+    typeAt(a, "sub", 0, "a");
+    typeAt(b, "sub", 0, "b");
+    agree([a, b], "both typed in the copy in the item");
+    expect(outline(a)).toMatch(/^-holder \| --sub(ab|ba) \| -sub \| -sub$/);
+  });
+
+  it("keeps what one types in a copy of an item while the other takes the block of the first copy out of the list", () => {
+    const three = item("three");
+    const [a, b] = start(
+      p("one"),
+      bulletList.create(null, [item("two"), three, three]),
+      p("four"),
+    );
+    // The paragraph of the first copy, put before that copy: the list is cut
+    // in two there, and the second copy goes to the second list.
+    const { node, pos } = nth(a, "three", 0);
+    const tr = a.state.tr.delete(pos - 1, pos - 1 + node.nodeSize);
+    tr.insert(tr.mapping.map(pos - 2), node);
+    a.dispatchMoving(node, tr);
+    typeAt(b, "three", 1, "!");
+    agree([a, b], "moved and typed");
+    expect(outline(a)).toBe(
+      `one | -two | three | - | -three${tree ? "!" : ""} | four`,
+    );
+  });
+
+  it("keeps what one types in a copy of an item while the other takes the block of the second copy out of the list", () => {
+    const three = item("three");
+    const [a, b] = start(
+      p("one"),
+      bulletList.create(null, [item("two"), three, three]),
+      p("four"),
+    );
+    // The paragraph of the second copy, put after the list: what is left of
+    // that copy is an empty item, and the list ends with an empty paragraph.
+    const { node, pos } = nth(a, "three", 1);
+    const tr = a.state.tr.delete(pos - 1, pos - 1 + node.nodeSize);
+    tr.insert(tr.mapping.map(pos + node.nodeSize + 2), node);
+    a.dispatchMoving(node, tr);
+    typeAt(b, "three", 0, "!");
+    agree([a, b], "moved and typed");
+    expect(outline(a)).toBe("one | -two | -three! | - |  | three | four");
+  });
+
+  it("indents the second of two copies of an item under the first", () => {
+    const three = item("three");
+    const [a, b] = start(bulletList.create(null, [item("two"), three, three]));
+    const { pos } = nth(a, "three", 1);
+    a.caretAt(pos);
+    expect(sinkListItem(listItem)(a.state, (tr) => a.dispatch(tr))).toBe(true);
+    agree([a, b], "indented");
+    expect(outline(a)).toBe("-two | -three | --three");
+  });
+
+  it("writes a change to a node at two places as one change, which one undo takes back", () => {
+    const [a, b] = start(p("alpha"), p("bravo"));
+    const alpha = a.state.doc.child(0);
+    a.dispatch(a.state.tr.insert(alpha.nodeSize, alpha));
+    settle([a, b]);
+    const was = a.state.doc.toJSON();
+    const sent = a.outbox.get(b)!.length;
+    a.dispatch(
+      a.state.tr.setSelection(
+        TextSelection.create(a.state.doc, 2, alpha.nodeSize + 2),
+      ),
+    );
+    expect(wrapInList(bulletList)(a.state, (tr) => a.dispatch(tr))).toBe(true);
+    expect(a.outbox.get(b)!.length - sent).toBe(1);
+    agree([a, b], "wrapped");
+    expect(a.undo()).toBe(true);
+    expect(a.state.doc.toJSON()).toEqual(was);
+  });
+
+  it("outdents the second of two copies of an item again once it is under the first", () => {
+    const three = item("three");
+    const [a, b] = start(bulletList.create(null, [item("two"), three, three]));
+    a.caretAt(nth(a, "three", 1).pos);
+    expect(sinkListItem(listItem)(a.state, (tr) => a.dispatch(tr))).toBe(true);
+    // The item keeps its block when it leaves the sub-list: `Replica` checks.
+    a.caretAt(nth(a, "three", 1).pos);
+    expect(liftListItem(listItem)(a.state, (tr) => a.dispatch(tr))).toBe(true);
+    agree([a, b], "outdented");
+    expect(outline(a)).toBe("-two | -three | -three");
   });
 });
 

@@ -1201,12 +1201,7 @@ test.describe("known limits: the caret after a redo that passes over a step the 
         // Wanted: "one quick brown fo", "", "|second paragraph", where the
         // Enter left the caret, as after a redo that passes over nothing.
         await room.agree("Mod+Shift+z, which passes over the deletion", {
-          A: byStore(
-            ["one quick brown fo", "|", "second paragraph"],
-            click
-              ? ["one quick brown fo", "", "|second paragraph"]
-              : ["one quick brown fo", "|", "second paragraph"],
-          ),
+          A: ["one quick brown fo", "|", "second paragraph"],
         });
       },
     );

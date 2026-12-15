@@ -1,4 +1,9 @@
-import type { Cursor, LoroEventBatch, LoroMap } from "loro-crdt";
+import {
+  type Cursor,
+  type LoroEventBatch,
+  type LoroMap,
+  LoroTree,
+} from "loro-crdt";
 import { Fragment, type Node, Slice } from "prosemirror-model";
 import {
   type EditorState,
@@ -23,11 +28,15 @@ import {
   type LoroDocType,
   type LoroNodeContainerType,
   type LoroNodeMapping,
+  NODE_NAME_KEY,
+  type PositionMap,
   ROOT_DOC_KEY,
   safeSetSelection,
+  TREE_KEY,
   updateLoroToPmState,
   WEAK_NODE_TO_LORO_CONTAINER_MAPPING,
 } from "./lib";
+import { type FitsAt, RESCUE_ORIGIN, rescueBlocks } from "./rescue";
 import {
   loroSyncPluginKey,
   type LoroSyncPluginProps,
@@ -47,6 +56,8 @@ type PluginTransactionType =
       type: "doc-changed";
       /** Blocks the change moved: see `movedBlocks`. */
       moved: ReadonlySet<Node>;
+      /** Where the change took each position of the document before it. */
+      steps: PositionMap;
     }
   | {
       type: "non-local-updates";
@@ -96,6 +107,7 @@ export const LoroSyncPlugin = (props: LoroSyncPluginProps): Plugin => {
                 newEditorState,
                 props.containerId,
                 meta.moved,
+                meta.steps,
               );
             }
             // The editor and the Loro document agree again.
@@ -139,6 +151,7 @@ export const LoroSyncPlugin = (props: LoroSyncPluginProps): Plugin => {
         return newEditorState.tr.setMeta(loroSyncPluginKey, {
           type: "doc-changed",
           moved: movedBlocks(transactions),
+          steps: positionsThrough(transactions),
         });
       }
       return null;
@@ -146,7 +159,9 @@ export const LoroSyncPlugin = (props: LoroSyncPluginProps): Plugin => {
     view: (view: EditorView) => {
       const timeoutId = setTimeout(() => init(view), 0);
       return {
-        update: (_view: EditorView, _prevState: EditorState) => {},
+        // What came in may have left a block under a deleted one with no
+        // event at all, so each update looks at what is new.
+        update: (view: EditorView) => rescue(view, "new"),
         destroy: () => {
           clearTimeout(timeoutId);
           // ProseMirror destroys the plugin views both when the editor goes
@@ -168,6 +183,21 @@ export const LoroSyncPlugin = (props: LoroSyncPluginProps): Plugin => {
     },
   });
 };
+
+/** The positions of a document mapped through each transaction in turn. */
+function positionsThrough(transactions: readonly Transaction[]): PositionMap {
+  return {
+    mapResult(pos, assoc) {
+      let deleted = false;
+      for (const tr of transactions) {
+        const result = tr.mapping.mapResult(pos, assoc);
+        deleted ||= result.deleted;
+        pos = result.pos;
+      }
+      return { pos, deleted };
+    },
+  };
+}
 
 /**
  * The blocks that a change took out and put back, as the same node objects:
@@ -295,6 +325,8 @@ function init(view: EditorView) {
     });
     view.dispatch(tr);
   }
+  OPENED.add(view);
+  rescue(view, "all");
 }
 
 /** The children a change touched: [from, oldTo) before it, [from, newTo) after. */
@@ -490,6 +522,70 @@ function inlineBetween(doc: Node, from: number, to: number): string | null {
 }
 
 function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
+  showLoroEvent(view, event);
+  if (event.by === "import") {
+    rescue(view, "new");
+  }
+}
+
+/** Editors whose document is shown, and those putting blocks back. */
+const OPENED = new WeakSet<EditorView>();
+const RESCUING = new WeakSet<EditorView>();
+
+/**
+ * Puts back the blocks left under a block someone else deleted (see
+ * `rescueBlocks`), in an editor that can be edited: with `"new"`, what the
+ * operations since its last look left there; with `"all"`, on opening, those
+ * of the whole page, as the two changes may have met before any editor was
+ * open on it.
+ */
+function rescue(view: EditorView, look: "new" | "all") {
+  // `editable` is false for a snapshot; a stand-in for a view may not say.
+  if (
+    !OPENED.has(view) ||
+    RESCUING.has(view) ||
+    view.isDestroyed ||
+    (view as { editable?: boolean }).editable === false
+  ) {
+    return;
+  }
+  const state = loroSyncPluginKey.getState(view.state);
+  if (state == null) {
+    return;
+  }
+  const tree: unknown = (rootOf(state) as LoroMap).get(TREE_KEY);
+  if (!(tree instanceof LoroTree)) {
+    return;
+  }
+  const { schema } = view.state;
+  const fits: FitsAt = (place, block) => {
+    const type = schema.nodes[block.data.get(NODE_NAME_KEY) as string];
+    if (type == null) {
+      // A type of another version of the app: its own editor will tell.
+      return true;
+    }
+    const host =
+      place.parent == null
+        ? view.state.doc
+        : state.mapping.get(tree.getNodeByID(place.parent)!.data.id);
+    if (host == null || Array.isArray(host)) {
+      return false;
+    }
+    const at = Math.min(place.index, host.childCount);
+    return host.canReplaceWith(at, at, type);
+  };
+  // The commit shows the moves in the editor, which updates it again.
+  RESCUING.add(view);
+  try {
+    if (rescueBlocks(state.doc, tree, look, fits)) {
+      state.doc.commit({ origin: RESCUE_ORIGIN, timestamp: Date.now() });
+    }
+  } finally {
+    RESCUING.delete(view);
+  }
+}
+
+function showLoroEvent(view: EditorView, event: LoroEventBatch) {
   if (view.isDestroyed) {
     return;
   }
@@ -500,7 +596,11 @@ function updateNodeOnLoroEvent(view: EditorView, event: LoroEventBatch) {
     return;
   }
   state.changedBy = event.by;
-  if (event.by === "local" && event.origin !== "undo") {
+  if (
+    event.by === "local" &&
+    event.origin !== "undo" &&
+    event.origin !== RESCUE_ORIGIN
+  ) {
     return;
   }
 

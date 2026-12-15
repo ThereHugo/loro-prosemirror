@@ -1,6 +1,7 @@
 import {
   type ContainerID,
   Cursor,
+  LoroDoc,
   LoroList,
   LoroMap,
   LoroText,
@@ -20,6 +21,7 @@ import {
   ownerOf,
   readKids,
   TREE_KEY,
+  TreeKids,
   type LoroDocType,
   type LoroNodeMapping,
   ROOT_DOC_KEY,
@@ -375,6 +377,12 @@ export function stableCaretAt(
   const nodeParent = pos.node(pos.depth);
 
   const loroId = containerOfNodeAt(pos, doc, mapping);
+  if (loroId != null && !nodeParent.inlineContent && !nodeParent.isLeaf) {
+    const kids = readKids(doc.getContainerById(loroId), true, mapping);
+    if (kids instanceof TreeKids) {
+      return { cursor: gapCursorAt(pos, loroId, doc, mapping) };
+    }
+  }
   const children = loroId ? childrenOf(doc.getContainerById(loroId)) : null;
   if (!children) {
     return {};
@@ -576,6 +584,10 @@ export function locateCursor(
   mapping: LoroNodeMapping,
   rootId?: ContainerID,
 ): { pos: number; exact: boolean } | null {
+  const between = locateGapCursor(cursor, doc, mapping, rootId);
+  if (between !== undefined) {
+    return between == null ? null : { pos: between, exact: true };
+  }
   let found: ReturnType<LoroDocType["getCursorPos"]>;
   try {
     found = doc.getCursorPos(cursor);
@@ -704,10 +716,37 @@ export function positionInContainer(
   return node != null ? start : null;
 }
 
+/** The size of the first `upTo` children that a node's container shows. */
+function offsetOf(
+  node: Node,
+  shown: ChildList,
+  items: (LoroMap | LoroText)[],
+  upTo: number,
+  mapping: LoroNodeMapping,
+): number {
+  let offset = 0;
+  if (node.inlineContent || node.childCount !== shown.length) {
+    for (let i = 0; i < Math.min(upTo, items.length); i++) {
+      const item = items[i];
+      offset +=
+        item instanceof LoroText
+          ? item.length
+          : sizeOfMapped(mapping.get(item.id));
+    }
+  } else {
+    for (let i = 0; i < Math.min(upTo, node.childCount); i++) {
+      offset += node.child(i).nodeSize;
+    }
+  }
+  return offset;
+}
+
 /**
  * `positionInContainer` for a document whose blocks are in a tree. The path
  * that Loro gives for a container says nothing of the blocks above it, so it
- * is found from the container up to the root, then followed down.
+ * is found from the container up to the root, then followed down. With
+ * `inBlocks`, the container is a node's and `index` is a place among the
+ * blocks under it, as Loro has them: the position between two blocks.
  */
 function positionInTree(
   containerId: ContainerID,
@@ -715,6 +754,7 @@ function positionInTree(
   doc: LoroDocType,
   mapping: LoroNodeMapping,
   root: LoroMap,
+  inBlocks = false,
 ): number | null {
   type Step = LoroMap | LoroText | LoroList;
   const chain: Step[] = [];
@@ -757,20 +797,7 @@ function positionInTree(
     if (upTo < 0) {
       return null;
     }
-    let offset = 0;
-    if (node.inlineContent || node.childCount !== shown.length) {
-      for (let i = 0; i < Math.min(upTo, items.length); i++) {
-        const item = items[i];
-        offset +=
-          item instanceof LoroText
-            ? item.length
-            : sizeOfMapped(mapping.get(item.id));
-      }
-    } else {
-      for (let i = 0; i < Math.min(upTo, node.childCount); i++) {
-        offset += node.child(i).nodeSize;
-      }
-    }
+    const offset = offsetOf(node, shown, items, upTo, mapping);
     if (target === map) {
       return start + offset;
     }
@@ -784,7 +811,151 @@ function positionInTree(
     node = mapping.get(map.id);
     start += offset + 1;
   }
-  return node != null ? start : null;
+  if (node == null || Array.isArray(node)) {
+    return null;
+  }
+  if (!inBlocks) {
+    return start;
+  }
+  const kids = readKids(map, !node.inlineContent && !node.isLeaf, mapping);
+  if (!(kids instanceof TreeKids)) {
+    return null;
+  }
+  const shown = new ChildList(kids, mapping);
+  const upTo = shown.indexInView(Math.min(index, kids.length));
+  return start + offsetOf(node, shown, shown.toArray(), upTo, mapping);
+}
+
+// A place between two blocks of a tree. Loro has no cursor for a place in a
+// tree, so it is said by the block next to it: before the block that follows
+// it, after the last block of a parent, or at the start of a parent with no
+// block. It travels as a Loro `Cursor`, as other carets do, through the
+// stores of presence and Loro's UndoManager: one bound to a list that no
+// document has, whose name says the place. Such a cursor is read here and
+// never given to `getCursorPos`, which would create that list.
+const GAP = "loro-prosemirror:gap:";
+type GapSide = "before" | "after" | "start";
+type Gap = { block: ContainerID; side: GapSide };
+
+/** Makes the cursors of `gapCursor`: never synced, nor written to. */
+let gapLists = new LoroDoc();
+let gapCount = 0;
+
+function gapCursor(block: ContainerID, side: GapSide): Cursor | undefined {
+  // Each place names a list of its own: start again now and then, so that
+  // they do not pile up.
+  if (++gapCount > 1000) {
+    gapLists = new LoroDoc();
+    gapCount = 0;
+  }
+  return gapLists
+    .getList(`${GAP}${side}:${block}`)
+    .getCursor(0, side === "after" ? 1 : -1);
+}
+
+/** The place between blocks that a cursor of `gapCursor` says, if it is one. */
+export function readGap(cursor: Cursor): Gap | null {
+  const id = cursor.containerId();
+  const head = `cid:root-${GAP}`;
+  if (!id.startsWith(head) || !id.endsWith(":List")) {
+    return null;
+  }
+  const rest = id.slice(head.length, -":List".length);
+  const colon = rest.indexOf(":");
+  const side = rest.slice(0, colon);
+  if (side !== "before" && side !== "after" && side !== "start") {
+    return null;
+  }
+  return { block: rest.slice(colon + 1) as ContainerID, side };
+}
+
+/** Where a place between blocks is, or null when its block is gone. */
+function locateGap(
+  gap: Gap,
+  doc: LoroDocType,
+  mapping: LoroNodeMapping,
+  rootId?: ContainerID,
+): number | null {
+  const root = rootId ? doc.getContainerById(rootId) : doc.getMap(ROOT_DOC_KEY);
+  if (!(root instanceof LoroMap)) {
+    return null;
+  }
+  let block: unknown;
+  try {
+    block = doc.getContainerById(gap.block);
+  } catch {
+    return null;
+  }
+  if (!(block instanceof LoroMap)) {
+    return null;
+  }
+  if (gap.side === "start") {
+    return positionInTree(block.id, 0, doc, mapping, root, true);
+  }
+  const owner = ownerOf(block);
+  if (!(owner instanceof LoroMap)) {
+    return null;
+  }
+  const kids = readKids(owner, true, mapping);
+  if (!(kids instanceof TreeKids)) {
+    return null;
+  }
+  const index = kids.toArray().findIndex((one) => one.id === block.id);
+  if (index < 0) {
+    return null;
+  }
+  return positionInTree(
+    owner.id,
+    index + (gap.side === "after" ? 1 : 0),
+    doc,
+    mapping,
+    root,
+    true,
+  );
+}
+
+/**
+ * The place between the blocks of a tree that `pos` is at: `pos` is not in
+ * a textblock, and `parentId` is the container of its parent.
+ */
+function gapCursorAt(
+  pos: ResolvedPos,
+  parentId: ContainerID,
+  doc: LoroDocType,
+  mapping: LoroNodeMapping,
+): Cursor | undefined {
+  const parent = pos.parent;
+  const index = pos.index();
+  if (index < parent.childCount) {
+    const next = childContainer(parentId, parent, index, doc, mapping);
+    return next != null ? gapCursor(next, "before") : undefined;
+  }
+  if (index > 0) {
+    const last = childContainer(parentId, parent, index - 1, doc, mapping);
+    return last != null ? gapCursor(last, "after") : undefined;
+  }
+  return gapCursor(parentId, "start");
+}
+
+/** The position right after a block of a tree, or null when it is gone. */
+export function positionAfterBlock(
+  block: ContainerID,
+  doc: LoroDocType,
+  mapping: LoroNodeMapping,
+  rootId?: ContainerID,
+): number | null {
+  return locateGap({ block, side: "after" }, doc, mapping, rootId);
+}
+
+/** The position of a place between blocks, for a document of `rootId`. */
+export function locateGapCursor(
+  cursor: Cursor,
+  doc: LoroDocType,
+  mapping: LoroNodeMapping,
+  rootId?: ContainerID,
+): number | null | undefined {
+  const gap = readGap(cursor);
+  return gap == null ? undefined : locateGap(gap, doc, mapping, rootId);
 }
 
 export function cursorEq(a?: Cursor | null, b?: Cursor | null) {

@@ -21,6 +21,7 @@ import { expect, vi } from "vitest";
 import {
   createNodeFromLoroObj,
   readKids,
+  TreeKids,
   LoroSyncPlugin,
   loroSyncPluginKey,
   LoroUndoPlugin,
@@ -174,10 +175,13 @@ export class Replica {
       state: EditorState.create({ schema: own, plugins: [sync, history] }),
       isDestroyed: false,
       dispatch(tr: Transaction) {
+        const previous = replica.view.state;
         replica.apply(tr);
+        // As an editor's view does after each change.
+        synced.update?.(replica.view as unknown as EditorView, previous);
       },
     };
-    sync.spec.view!(this.view as unknown as EditorView);
+    const synced = sync.spec.view!(this.view as unknown as EditorView);
     history.spec.view!(this.view as unknown as EditorView);
     // The sync plugin loads the document from a timer.
     vi.runOnlyPendingTimers();
@@ -212,10 +216,55 @@ export class Replica {
   }
 
   /**
+   * Every block of the page at any depth, in document order, with the Loro
+   * container behind it and the container of its parent. A block that no
+   * container backs, as one added to complete a node for the schema, and the
+   * blocks inside it, have "" for a container.
+   */
+  places(): { node: Node; id: string; parent: string }[] {
+    const out: { node: Node; id: string; parent: string }[] = [];
+    const { nodes } = this.state.schema;
+    const unbacked = (node: Node, parent: string) =>
+      node.descendants((inner) => {
+        if (inner.isInline) {
+          return false;
+        }
+        out.push({ node: inner, id: "", parent });
+        return true;
+      });
+    const walk = (map: LoroMap, node: Node) => {
+      if (node.inlineContent || node.isLeaf) {
+        return;
+      }
+      const kids = readKids(map, true);
+      const shown = ((kids?.toArray() ?? []) as unknown[]).filter(
+        (child) =>
+          !(child instanceof LoroMap) ||
+          nodes[child.get("nodeName") as string] != null,
+      );
+      const match = shown.length === node.childCount;
+      node.forEach((child, _offset, index) => {
+        const container = match ? shown[index] : undefined;
+        if (!(container instanceof LoroMap)) {
+          out.push({ node: child, id: "", parent: map.id });
+          unbacked(child, "");
+          return;
+        }
+        out.push({ node: child, id: container.id, parent: map.id });
+        walk(container, child);
+      });
+    };
+    walk(this.doc.getMap("doc"), this.state.doc);
+    return out;
+  }
+
+  /**
    * What an editor view does with a transaction. Then: a block that a local
-   * change did not touch is still backed by the container it had. Equal
-   * editors and equal documents do not show this; where someone else's typing
-   * lands depends on it.
+   * change did not touch is still backed by a container it had, at any depth.
+   * In a tree a block keeps its container wherever it goes; in plain lists
+   * only where its parent kept its own, since a list cannot take in a block
+   * from another. Equal editors and equal documents do not show this; where
+   * someone else's typing lands depends on it.
    */
   private apply(tr: Transaction): void {
     const previous = this.view.state;
@@ -223,45 +272,67 @@ export class Replica {
       tr.docChanged &&
       tr.getMeta(loroSyncPluginKey) == null &&
       tr.getMeta("addToHistory") !== false;
-    const had = local ? this.containers() : [];
+    const had = local ? this.places() : [];
     this.view.state = previous.applyTransaction(tr).state;
     if (!local) {
       return;
     }
     // A node that was on the page more than once had a container at each
     // place.
-    const before = new Map<Node, string[]>();
-    previous.doc.forEach((block, _offset, index) => {
-      const ids = before.get(block) ?? [];
-      ids.push(had[index] ?? "");
-      before.set(block, ids);
-    });
-    const has = this.containers();
-    const { doc } = this.view.state;
-    doc.forEach((block, _offset, index) => {
-      // Nothing to keep for a block that no container backed: one added
-      // to complete a page for the schema.
-      const was = before.get(block)?.filter((id) => id !== "");
-      if (was === undefined || was.length === 0) {
-        return;
+    const before = new Map<Node, { ids: string[]; parents: string[] }>();
+    for (const { node, id, parent } of had) {
+      if (id === "") {
+        continue;
+      }
+      const was = before.get(node) ?? { ids: [], parents: [] };
+      was.ids.push(id);
+      was.parents.push(parent);
+      before.set(node, was);
+    }
+    const now = new Map<Node, { ids: string[]; parents: string[] }>();
+    for (const { node, id, parent } of this.places()) {
+      const is = now.get(node) ?? { ids: [], parents: [] };
+      is.ids.push(id);
+      is.parents.push(parent);
+      now.set(node, is);
+    }
+    // The block being moved and what is inside it: see `moving`.
+    const moved = new Set<Node>();
+    if (this.moving != null) {
+      moved.add(this.moving);
+      this.moving.descendants((inner) => {
+        moved.add(inner);
+      });
+    }
+    // The page's own store: one that keeps lists does so with the tree on.
+    const tree = readKids(this.doc.getMap("doc"), true) instanceof TreeKids;
+    let index = 0;
+    for (const [node, is] of now) {
+      index++;
+      // Nothing to keep for a block that no container backed: one added to
+      // complete a page for the schema.
+      const was = before.get(node);
+      if (was === undefined || is.ids.every((id) => id === "")) {
+        continue;
       }
       // A block can be in the page more than once as the same node, as
       // after a copy-drag: one of its places keeps the container.
-      if (has.some((id, i) => was.includes(id) && doc.child(i) === block)) {
+      if (is.ids.some((id) => was.ids.includes(id))) {
         this.kept++;
-        return;
+        continue;
       }
-      if (!was.includes(has[index])) {
-        // Loro cannot move a container: the moved block gets a new one.
-        if (block === this.moving || this.movingAny) {
-          return;
-        }
-        throw new Error(
-          `${this.name}: block ${index} ("${block.textContent}") was not touched but its container changed`,
-        );
+      if (moved.has(node) || this.movingAny) {
+        continue;
       }
-      this.kept++;
-    });
+      // In plain lists a block that went under another parent is created
+      // again there.
+      if (!tree && !is.parents.some((parent) => was.parents.includes(parent))) {
+        continue;
+      }
+      throw new Error(
+        `${this.name}: block ${index} ("${node.textContent}", ${node.type.name}) was not touched but its container changed: was [${was.ids.join(",")}], is [${is.ids.join(",")}]`,
+      );
+    }
   }
 
   dispatch(tr: Transaction): void {

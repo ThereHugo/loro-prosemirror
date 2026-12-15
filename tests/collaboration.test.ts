@@ -3,10 +3,11 @@
 // one piece, their caret stays in their text, what they type is kept. That an
 // editor equals its Loro document and that everyone ends up with the same
 // document is checked too, but says nothing about whose text lands where.
-import { type Cursor, LoroDoc, LoroList } from "loro-crdt";
+import { Cursor, LoroDoc, LoroList } from "loro-crdt";
 import type { Node } from "prosemirror-model";
 import {
   type EditorState,
+  NodeSelection,
   type Selection,
   TextSelection,
   type Transaction,
@@ -35,7 +36,7 @@ import {
   team,
 } from "./replica";
 import { loroSyncPluginKey, loroUndoPluginKey, readKids } from "../src";
-import { storedShape } from "./utils";
+import { byStore, storedShape } from "./utils";
 import {
   convertPmSelectionToCursors,
   locateCursor,
@@ -1539,6 +1540,97 @@ describe("content this schema cannot show", () => {
   }
 });
 
+// A caret between two blocks, as a node selection has at both ends. In a
+// tree it is said by the block next to it, and travels as a Loro cursor that
+// no document holds; in a list it is a cursor in the list.
+describe("a place between two blocks", () => {
+  const cursorAt = (replica: Replica, pos: number): Cursor =>
+    convertPmSelectionToCursors(
+      replica.state.doc,
+      { anchor: pos, head: pos } as Selection,
+      loroSyncPluginKey.getState(replica.state)!,
+    ).anchor!;
+  const find = (replica: Replica, cursor: Cursor) =>
+    locateCursor(
+      cursor,
+      replica.doc,
+      loroSyncPluginKey.getState(replica.state)!.mapping,
+    )?.pos;
+
+  it("is found after the last block, through the bytes a cursor is sent as, when the other adds a block after it", () => {
+    const [a, b] = pair();
+    a.fill(p("alpha"), p("bravo"));
+    settle([a, b]);
+    const sent = Cursor.decode(cursorAt(a, 14).encode());
+    b.dispatch(b.state.tr.insert(14, p("charlie")));
+    settle([a, b]);
+    // A list ties the cursor to its end.
+    expect(find(a, sent)).toBe(byStore(23, 14));
+    expect(find(b, sent)).toBe(byStore(23, 14));
+  });
+
+  it("is found inside a list and an item, and at the start of the page", () => {
+    const [a, b] = pair();
+    a.fill(p("alpha"), schema.node("bulletList", null, [item("one")]));
+    settle([a, b]);
+    // Before the item's paragraph, before the item, before the list.
+    for (const pos of [9, 8, 7, 0]) {
+      expect(find(b, cursorAt(a, pos)), `at ${pos}`).toBe(pos);
+    }
+  });
+
+  it("follows the block after it when the other moves that block", () => {
+    const [a, b] = pair();
+    a.fill(p("alpha"), p("bravo"), p("charlie"));
+    settle([a, b]);
+    const before = cursorAt(a, 14); // |charlie
+    b.move(2, 0);
+    settle([a, b]);
+    expect(a.text).toBe("charlie\nalpha\nbravo");
+    // A list cannot move a block: the cursor's block is gone, and it falls
+    // to the end.
+    expect(find(a, before)).toBe(byStore(23, 0));
+  });
+
+  it("is gone with the block that said it", () => {
+    const [a, b] = pair();
+    a.fill(p("alpha"), p("bravo"));
+    settle([a, b]);
+    const before = cursorAt(a, 7); // |bravo
+    b.dispatch(b.state.tr.delete(7, 14));
+    settle([a, b]);
+    // A list keeps the cursor at the place the block was in.
+    expect(find(a, before)).toBe(byStore(7, undefined));
+  });
+
+  it("puts a block's selection back over its text on undo when the other added a block before it", () => {
+    const [a, b] = pair();
+    a.fill(p("alpha"), p("bravo"), p("charlie"));
+    settle([a, b]);
+    a.dispatch(a.state.tr.setSelection(NodeSelection.create(a.state.doc, 7)));
+    // A change elsewhere that leaves the selection on "bravo".
+    a.dispatch(a.state.tr.insertText("X", 15));
+    b.dispatch(b.state.tr.insert(0, p("new")));
+    a.receive(b, 99);
+    expect(a.undo()).toBe(true);
+    expect(a.text).toBe("new\nalpha\nbravo\ncharlie");
+    const { from, to } = a.state.selection;
+    expect([from, to]).toEqual([5 + 7 + 1, 5 + 7 + 6]);
+  });
+
+  it("puts the caret in the last of the empty blocks a redo brings back, when it was put elsewhere after the undo", () => {
+    const a = new Replica("a", 11n);
+    a.fill(p("alpha"), p("bravo"));
+    a.dispatch(a.state.tr.insert(7, [p(""), p("")]));
+    expect(a.text).toBe("alpha\n\n\nbravo");
+    expect(a.undo()).toBe(true);
+    a.caretAt(1);
+    expect(a.redo()).toBe(true);
+    expect(a.text).toBe("alpha\n\n\nbravo");
+    expect(a.state.selection.head).toBe(7 + 2 + 1);
+  });
+});
+
 describe("undo", () => {
   // Loro's UndoManager moves the cursors it keeps by the index of their
   // character. A cursor bound to the character before the caret was carried
@@ -1645,8 +1737,9 @@ describe("moving a block", () => {
     }
   });
 
-  // The moved block is created again. Its container is not given to another
-  // block of the same change, which would get what someone typed in it.
+  // In a list the moved block is created again. Its container is not given
+  // to another block of the same change, which would get what someone typed
+  // in it. In a tree the block is moved, with what was typed in it.
   it("does not put what one types in a block that the other moves into a block added with the move", () => {
     const [a, b] = pair();
     a.fill(p("alpha"), p("bravo"), p("charlie"));
@@ -1657,7 +1750,9 @@ describe("moving a block", () => {
     const tr = a.state.tr.delete(14, 23).insert(0, charlie);
     a.dispatchMoving(charlie, tr.insert(tr.doc.content.size, p("new")));
     settle([a, b]);
-    expect(a.text).toBe("charlie\nalpha\nbravo\nnew");
+    expect(a.text).toBe(
+      byStore("charlie\nalpha\nbravo\nnew", "charlie-B\nalpha\nbravo\nnew"),
+    );
     expect(b.text).toBe(a.text);
   });
 
@@ -1672,7 +1767,9 @@ describe("moving a block", () => {
     const heading = schema.node("heading", null, [schema.text("new")]);
     a.dispatchMoving(charlie, tr.insert(tr.doc.content.size, heading));
     settle([a, b]);
-    expect(a.text).toBe("charlie\nalpha\nbravo\nnew");
+    expect(a.text).toBe(
+      byStore("charlie\nalpha\nbravo\nnew", "charlie-B\nalpha\nbravo\nnew"),
+    );
     expect(b.text).toBe(a.text);
   });
 
@@ -1933,7 +2030,7 @@ describe("known limits", () => {
   });
 
   // Loro cannot move a container in a list: the moved block is deleted and
-  // created again.
+  // created again. Not with the blocks in a tree.
   it("loses what one types in a block that the other moves, at the same moment", () => {
     const [a, b] = pair();
     a.fill(p("alpha"), p("bravo"), p("charlie"));
@@ -1942,11 +2039,13 @@ describe("known limits", () => {
     b.caretAt(1 + 5);
     b.type("-B");
     settle([a, b]);
-    expect(b.text).toBe("bravo\ncharlie\nalpha");
+    expect(b.text).toBe(
+      byStore("bravo\ncharlie\nalpha", "bravo\ncharlie\nalpha-B"),
+    );
   });
 
   // The same for a block put into a list, or taken out of one: it becomes a
-  // child of another container.
+  // child of another container. Not with the blocks in a tree.
   it("loses what one types in a block that the other puts into a list, at the same moment", () => {
     const [a, b] = pair();
     a.fill(p("alpha"), p("bravo"), p("charlie"));
@@ -1964,7 +2063,9 @@ describe("known limits", () => {
     b.caretAt(7 + 1 + 5);
     b.type("-B");
     settle([a, b]);
-    expect(b.text).toBe("alpha\nbravo\ncharlie");
+    expect(b.text).toBe(
+      byStore("alpha\nbravo\ncharlie", "alpha\nbravo-B\ncharlie"),
+    );
   });
 
   // When what the caret was bound to is gone, its place is found from the
@@ -2034,6 +2135,8 @@ describe("known limits", () => {
     expect(stored().attributes).toEqual({ tone: "tip", level: 2 });
   });
 
+  // Each writes the second half as a new block. In a tree two blocks added
+  // at the same place by two people come in another order.
   it("doubles the end of a block when both press Enter in its middle at the same moment", () => {
     expect(
       both(
@@ -2041,7 +2144,7 @@ describe("known limits", () => {
         (s) => s.tr.split(1 + 4),
         (s) => s.tr.split(1 + 8),
       ),
-    ).toBe("one \ntwo three\nthree");
+    ).toBe(byStore("one \ntwo three\nthree", "one \nthree\ntwo three"));
   });
 });
 

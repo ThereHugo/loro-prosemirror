@@ -11,7 +11,12 @@ import {
   splitListItem,
   wrapInList,
 } from "prosemirror-schema-list";
-import { EditorState, type Plugin } from "prosemirror-state";
+import {
+  type Command,
+  EditorState,
+  type Plugin,
+  TextSelection,
+} from "prosemirror-state";
 import {
   type Decoration,
   type DecorationSet,
@@ -79,6 +84,49 @@ const schema = new Schema({
   },
 });
 
+/**
+ * Moves the block the caret is in one place up (-1) or down (1) among its
+ * siblings, as the move key of an editor does: the same node is put back, so
+ * that the binding can tell a move. In the first paragraph of an item, the
+ * item moves.
+ */
+const moveBlock =
+  (direction: -1 | 1): Command =>
+  (state, dispatch) => {
+    const { $from, anchor, head } = state.selection;
+    let depth = $from.depth;
+    if (
+      depth > 1 &&
+      $from.node(depth - 1).type === schema.nodes.listItem &&
+      $from.index(depth - 1) === 0
+    ) {
+      depth--;
+    }
+    if (depth < 1) {
+      return false;
+    }
+    const parent = $from.node(depth - 1);
+    const index = $from.index(depth - 1);
+    const other = parent.maybeChild(index + direction);
+    if (other == null) {
+      return false;
+    }
+    if (dispatch) {
+      const block = parent.child(index);
+      const start = $from.before(depth);
+      const to =
+        direction === 1 ? start + other.nodeSize : start - other.nodeSize;
+      const tr = state.tr.delete(start, start + block.nodeSize);
+      tr.insert(to, block);
+      const shift = to - start;
+      tr.setSelection(
+        TextSelection.create(tr.doc, anchor + shift, head + shift),
+      );
+      dispatch(tr);
+    }
+    return true;
+  };
+
 const keys = keymap({
   "Mod-z": undo,
   "Mod-y": redo,
@@ -90,6 +138,8 @@ const keys = keymap({
   Tab: sinkListItem(schema.nodes.listItem),
   "Shift-Tab": liftListItem(schema.nodes.listItem),
   "Mod-Shift-8": wrapInList(schema.nodes.bulletList),
+  "Alt-ArrowUp": moveBlock(-1),
+  "Alt-ArrowDown": moveBlock(1),
 });
 
 const toBase64 = (bytes: Uint8Array): string => {

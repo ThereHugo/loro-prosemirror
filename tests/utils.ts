@@ -1,5 +1,6 @@
 import { Schema } from "prosemirror-model";
 import { EditorState } from "prosemirror-state";
+import { getBlockStore } from "../src";
 import {
   type Kids,
   type LoroNode,
@@ -58,3 +59,10 @@ export function storedShape(root: LoroMap): Record<string, unknown> {
 export function oneMs(): Promise<void> {
   return new Promise((r) => setTimeout(r));
 }
+
+/**
+ * What a test expects with the blocks in a plain list and in a tree: in a
+ * tree a block that is moved, or put into a list, stays the same block.
+ */
+export const byStore = <T>(list: T, tree: T): T =>
+  getBlockStore() === "tree" ? tree : list;

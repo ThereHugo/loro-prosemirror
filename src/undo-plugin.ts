@@ -16,6 +16,7 @@ import {
 } from "./cursor/common";
 import type { LoroDocType } from "./lib";
 import { setCaretNear } from "./redo-caret";
+import { RESCUE_ORIGIN } from "./rescue";
 import { syncCursorsToPmSelection } from "./sync-plugin";
 import { loroSyncPluginKey, type LoroSyncPluginState } from "./sync-plugin-key";
 import { configLoroTextStyle } from "./text-style";
@@ -50,6 +51,8 @@ export const LoroUndoPlugin = (props: LoroUndoPluginProps): Plugin => {
 
         const undoManager = (manager ??= new UndoManager(props.doc, {}));
         undoManager.addExcludeOriginPrefix("sys:init");
+        // Blocks put back from under a deleted one: no one's change.
+        undoManager.addExcludeOriginPrefix(RESCUE_ORIGIN);
         return {
           undoManager,
           canUndo: undoManager.canUndo(),
