@@ -181,7 +181,7 @@ export class TreeKids {
       all =
         this.parent == null
           ? this.tree.roots()
-          : this.tree.getNodeByID(this.parent)?.children() ?? [];
+          : (this.tree.getNodeByID(this.parent)?.children() ?? []);
       kept?.set(this.id, all);
     }
     return all;
@@ -379,10 +379,7 @@ export type LoroDocType = LoroDoc<{
 }>;
 export type LoroNode = LoroMap<LoroNodeContainerType>;
 export type LoroContainer =
-  | LoroChildrenListType
-  | LoroMap<LoroNodeContainerType>
-  | LoroText
-  | LoroTree;
+  LoroChildrenListType | LoroMap<LoroNodeContainerType> | LoroText | LoroTree;
 export type LoroType = LoroContainer | Value;
 
 // Mapping from a Loro Container ID to a ProseMirror non-text node
@@ -1391,8 +1388,7 @@ export class ChildList {
 
   toArray(): (LoroMap<LoroNodeContainerType> | LoroText)[] {
     const all = this.list.toArray() as (
-      | LoroMap<LoroNodeContainerType>
-      | LoroText
+      LoroMap<LoroNodeContainerType> | LoroText
     )[];
     if (this.hiddenAt.length === 0) {
       return all;
@@ -1407,7 +1403,7 @@ export class ChildList {
     );
     // From the end, one deletion for each run of children that follow one
     // another in the list: a single one when none is hidden.
-    for (let end = count; end > 0; ) {
+    for (let end = count; end > 0;) {
       let start = end - 1;
       while (start > 0 && at[start - 1] === at[start] - 1) {
         start--;
@@ -2359,7 +2355,7 @@ function keepsContainerOnRename(obj: LoroMap, node: Node): boolean {
 /** The type a Loro node has in `schema`, if `schema` has it. */
 function storedNodeType(obj: LoroMap, schema: Schema) {
   const name = obj.get(NODE_NAME_KEY);
-  return typeof name === "string" ? schema.nodes[name] ?? null : null;
+  return typeof name === "string" ? (schema.nodes[name] ?? null) : null;
 }
 
 export function getLoroMapAttributes(
@@ -3229,7 +3225,7 @@ function forgetInside(container: unknown, mapping: LoroNodeMapping): void {
       ? []
       : under.parent == null
         ? under.tree.roots()
-        : under.tree.getNodeByID(under.parent)?.children() ?? [];
+        : (under.tree.getNodeByID(under.parent)?.children() ?? []);
   for (const node of nodes) {
     forgetInside(node.data, mapping);
   }

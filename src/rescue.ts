@@ -214,7 +214,7 @@ function placeOf(
       }
       const above = node.parent();
       parent = above?.id;
-      const siblings = above == null ? then.roots() : above.children() ?? [];
+      const siblings = above == null ? then.roots() : (above.children() ?? []);
       earlier = siblings.slice(0, node.index() ?? 0).map((one) => one.id);
     } catch {
       return null;
@@ -425,7 +425,7 @@ export function rescueBlocks(
       // Otherwise right after the nearest block above the place that the
       // schema takes it beside, such as a paragraph put into the deleted
       // item of a list: after the list.
-      for (let up = spot.parent; up != null; ) {
+      for (let up = spot.parent; up != null;) {
         const node = tree.getNodeByID(up);
         if (node == null || tree.isNodeDeleted(up)) {
           break;

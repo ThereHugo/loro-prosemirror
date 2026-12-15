@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import type { Meta, StoryFn } from "@storybook/react";
+import type { Meta, StoryFn } from "@storybook/react-vite";
 
 import { Editor } from "./Editor";
 import { Cursor, LoroDoc, PeerID, VersionVector } from "loro-crdt";
