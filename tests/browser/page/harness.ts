@@ -22,6 +22,11 @@ export type StartOptions = {
    * sent, as from an app that sets no colour.
    */
   color?: string | null;
+  /**
+   * The cursor plugin before the sync plugin, instead of after it: the
+   * cursors of the others are drawn whichever comes first.
+   */
+  cursorsFirst?: boolean;
 };
 
 export type Seen = {

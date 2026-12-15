@@ -398,6 +398,7 @@ function start(options: StartOptions): void {
         : { name: options.name, color: options.color ?? "#c2410c" },
   });
   const plugins = [
+    ...(options.cursorsFirst ? [cursors] : []),
     LoroSyncPlugin({ doc }),
     LoroUndoPlugin({
       doc,
@@ -406,7 +407,7 @@ function start(options: StartOptions): void {
           ? undefined
           : new UndoManager(doc, { mergeInterval: options.mergeInterval }),
     }),
-    cursors,
+    ...(options.cursorsFirst ? [] : [cursors]),
     keys,
     keymap(baseKeymap),
   ];

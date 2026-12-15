@@ -106,22 +106,29 @@ export const createCursorPlugin = (
       init(_, state) {
         return createDecorations(
           state,
+          loroSyncPluginKey.getState(state),
           store,
           plugin,
           createSelection,
           createCursor,
         );
       },
-      apply(tr, prevState, _oldState, newState) {
-        const loroState = loroSyncPluginKey.getState(newState);
-        const loroCursorState: { presenceUpdated: boolean } =
-          tr.getMeta(pluginKey);
+      apply(tr, prevState, oldState, newState) {
+        // The sync plugin's state as it is after this transaction. When this
+        // plugin comes before the sync plugin, the new state does not have
+        // it yet: the old one has the same object, which the sync plugin
+        // updates in place, and is the one to read where nothing changed.
+        const loroState =
+          loroSyncPluginKey.getState(newState) ??
+          loroSyncPluginKey.getState(oldState);
+        const meta: CursorMeta | undefined = tr.getMeta(pluginKey);
         if (
-          (loroState && loroState.changedBy !== "local") ||
-          (loroCursorState && loroCursorState.presenceUpdated)
+          tr.getMeta(loroSyncPluginKey)?.type === "non-local-updates" ||
+          meta?.presenceUpdated
         ) {
           return createDecorations(
             newState,
+            loroState,
             store,
             plugin,
             createSelection,
@@ -130,16 +137,10 @@ export const createCursorPlugin = (
         }
 
         const mapped = prevState.map(tr.mapping, tr.doc);
-        // A local change is in the Loro document once the sync plugin has
-        // handled its "doc-changed" transaction, which comes right after it.
-        // Mapping the cursors of the others through the change is not enough:
-        // a block that is moved is deleted and inserted again in ProseMirror,
-        // and the cursors in it are dropped, though in Loro they are still in
-        // the block. They are found again in Loro here. When they are where
-        // the mapping put them, the mapped ones stay, and so does their DOM.
-        if (tr.getMeta(loroSyncPluginKey)?.type === "doc-changed") {
+        if (meta?.relocate) {
           const found = createDecorations(
             newState,
+            loroState,
             store,
             plugin,
             createSelection,
@@ -149,6 +150,28 @@ export const createCursorPlugin = (
         }
         return mapped;
       },
+    },
+    // Mapping the cursors of the others through a local change is not
+    // enough: a block that is moved is deleted and inserted again in
+    // ProseMirror, and the cursors in it are dropped, though in Loro they
+    // are still in the block. They are found again in Loro once the change
+    // is in the Loro document: after the sync plugin's "doc-changed"
+    // transaction, whichever of the two plugins comes first. When they are
+    // where the mapping put them, the mapped ones stay, and so does their
+    // DOM.
+    appendTransaction(transactions, _oldState, newState) {
+      if (
+        !transactions.some(
+          (tr) => tr.getMeta(loroSyncPluginKey)?.type === "doc-changed",
+        ) ||
+        !hasOthers(newState, store)
+      ) {
+        return null;
+      }
+      const meta: CursorMeta = { relocate: true };
+      return newState.tr
+        .setMeta(pluginKey, meta)
+        .setMeta("addToHistory", false);
     },
     props: {
       decorations: (state) => {
@@ -241,6 +264,7 @@ export const createCursorPlugin = (
 
 function createDecorations(
   state: EditorState,
+  loroState: LoroSyncPluginState | undefined,
   store: CursorPresenceStore,
   _plugin: Plugin<DecorationSet>,
   createSelection: (user: PeerID) => DecorationAttrs,
@@ -248,7 +272,6 @@ function createDecorations(
 ): DecorationSet {
   const all = store.getAll();
   const d: Decoration[] = [];
-  const loroState = loroSyncPluginKey.getState(state);
   if (!loroState) {
     return DecorationSet.create(state.doc, []);
   }
@@ -303,6 +326,17 @@ function createDecorations(
 
   const decorations = DecorationSet.create(state.doc, d);
   return decorations;
+}
+
+/** The meta of a transaction for the cursor plugin. */
+type CursorMeta = { presenceUpdated?: boolean; relocate?: boolean };
+
+/** Whether the store holds a cursor of someone else. */
+function hasOthers(state: EditorState, store: CursorPresenceStore): boolean {
+  const self = loroSyncPluginKey.getState(state)?.doc.peerIdStr;
+  return Object.entries(store.getAll()).some(
+    ([peer, cursor]) => peer !== self && cursor.focus != null,
+  );
 }
 
 /** Whether two sets draw the same peers' cursors and selections, at the same places. */
