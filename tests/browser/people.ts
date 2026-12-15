@@ -364,9 +364,15 @@ export class Room {
     private readonly story: Story,
   ) {}
 
-  /** Move what each person produced into the queues towards the others. */
+  /**
+   * Move what each person produced into the queues towards the others. Each
+   * page first finishes what it was doing: a key that moves the caret is
+   * read by the editor from the browser's `selectionchange`, after the key
+   * press has returned, and the new cursor is only then sent.
+   */
   private async collect(): Promise<void> {
     for (const person of this.people) {
+      await person.settled();
       const [updates, presence] = await person.page.evaluate(() => [
         window.harness.take(),
         window.harness.takePresence(),

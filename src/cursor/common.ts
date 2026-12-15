@@ -129,7 +129,25 @@ export const createCursorPlugin = (
           );
         }
 
-        return prevState.map(tr.mapping, tr.doc);
+        const mapped = prevState.map(tr.mapping, tr.doc);
+        // A local change is in the Loro document once the sync plugin has
+        // handled its "doc-changed" transaction, which comes right after it.
+        // Mapping the cursors of the others through the change is not enough:
+        // a block that is moved is deleted and inserted again in ProseMirror,
+        // and the cursors in it are dropped, though in Loro they are still in
+        // the block. They are found again in Loro here. When they are where
+        // the mapping put them, the mapped ones stay, and so does their DOM.
+        if (tr.getMeta(loroSyncPluginKey)?.type === "doc-changed") {
+          const found = createDecorations(
+            newState,
+            store,
+            plugin,
+            createSelection,
+            createCursor,
+          );
+          return sameDecorations(mapped, found) ? mapped : found;
+        }
+        return mapped;
       },
     },
     props: {
@@ -262,7 +280,7 @@ function createDecorations(
     if (focus == null) {
       continue;
     }
-    d.push(Decoration.widget(focus, createCursor(peer as PeerID)));
+    d.push(Decoration.widget(focus, createCursor(peer as PeerID), { peer }));
     if (!cursorEq(cursor.anchor, cursor.focus)) {
       const anchor = locateCursor(
         cursor.anchor,
@@ -276,6 +294,7 @@ function createDecorations(
             Math.min(anchor, focus),
             Math.max(anchor, focus),
             createSelection(peer as PeerID),
+            { peer },
           ),
         );
       }
@@ -284,6 +303,21 @@ function createDecorations(
 
   const decorations = DecorationSet.create(state.doc, d);
   return decorations;
+}
+
+/** Whether two sets draw the same peers' cursors and selections, at the same places. */
+function sameDecorations(a: DecorationSet, b: DecorationSet): boolean {
+  const left = a.find();
+  const right = b.find();
+  return (
+    left.length === right.length &&
+    left.every(
+      (one, i) =>
+        one.from === right[i].from &&
+        one.to === right[i].to &&
+        one.spec.peer === right[i].spec.peer,
+    )
+  );
 }
 
 export function convertPmSelectionToCursors(
