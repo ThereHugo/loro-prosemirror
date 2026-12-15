@@ -163,7 +163,7 @@ export function endOfChange(
       return now - slide;
     }
   }
-  return overlap > 0 ? added ?? now : now;
+  return overlap > 0 ? (added ?? now) : now;
 }
 
 /** Puts the caret at a position of the document, or as near as it can be. */

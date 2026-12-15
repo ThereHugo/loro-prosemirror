@@ -294,7 +294,7 @@ function renderDom(root: HTMLElement, nameOf: (peer: string) => string) {
       }
       const own = MARK_OF_ELEMENT[node.tagName];
       const inside = node.classList.contains("loro-selection")
-        ? node.dataset.peer ?? "?"
+        ? (node.dataset.peer ?? "?")
         : peer;
       node.childNodes.forEach((child) =>
         visit(child, own ? [...marks, own] : marks, inside),
