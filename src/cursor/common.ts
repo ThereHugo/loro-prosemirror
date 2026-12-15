@@ -837,14 +837,19 @@ const GAP = "loro-prosemirror:gap:";
 type GapSide = "before" | "after" | "start";
 type Gap = { block: ContainerID; side: GapSide };
 
-/** Makes the cursors of `gapCursor`: never synced, nor written to. */
-let gapLists = new LoroDoc();
+/**
+ * Makes the cursors of `gapCursor`: never synced, nor written to. Made when
+ * first used and not when this module is loaded: an application may start
+ * Loro's WASM after it loads the module, and a document built before that
+ * throws.
+ */
+let gapLists: LoroDoc | undefined;
 let gapCount = 0;
 
 function gapCursor(block: ContainerID, side: GapSide): Cursor | undefined {
   // Each place names a list of its own: start again now and then, so that
   // they do not pile up.
-  if (++gapCount > 1000) {
+  if (gapLists == null || ++gapCount > 1000) {
     gapLists = new LoroDoc();
     gapCount = 0;
   }
