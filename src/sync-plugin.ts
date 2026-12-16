@@ -743,10 +743,13 @@ function showLoroEvent(view: EditorView, event: LoroEventBatch) {
   tr.setMeta(loroSyncPluginKey, {
     type: "non-local-updates",
   });
-  if (view.composing) {
-    keepComposition(view, editorState.doc, tr);
-  }
+  const kept = view.composing
+    ? keepComposition(view, editorState.doc, tr)
+    : undefined;
   view.dispatch(tr);
+  if (kept) {
+    settleComposition(view, kept);
+  }
 }
 
 /** The text an input method is composing in each view, while it does. */
@@ -756,6 +759,44 @@ const COMPOSED = new WeakMap<EditorView, string>();
 type ViewInternals = {
   domObserver?: { stopped: (f: () => void) => void };
 };
+
+/** The view's description of a DOM node, which ProseMirror does not export. */
+type DescribedNode = { pmViewDesc?: { node?: Node | null } };
+
+/**
+ * Changes the text of `text`, the node an input method composes in, to
+ * `to`, by inserting and deleting only what differs, unseen by the view:
+ * inserted first, then deleted, so that a range's start at the end of what
+ * is deleted goes to the deletion's start, after what was inserted, and the
+ * composition never takes in the other's text.
+ */
+function rewrite(view: EditorView, text: Text, to: string) {
+  const edit = simpleDiffString(text.nodeValue ?? "", to);
+  const write = () => {
+    text.insertData(edit.index, edit.insert);
+    text.deleteData(edit.index + edit.insert.length, edit.remove);
+  };
+  const observer = (view as unknown as ViewInternals).domObserver;
+  if (observer) {
+    observer.stopped(write);
+  } else {
+    write();
+  }
+}
+
+/**
+ * After the transaction is drawn: the node written by `keepComposition` is
+ * kept by the view when one of its pieces matches its old text, and a
+ * boundary of a decoration (the other's caret) can put what was written in
+ * a piece of its own, drawn apart. The node then shows that text twice: its
+ * text is set back to the one the view holds for it.
+ */
+function settleComposition(view: EditorView, text: Text) {
+  const node = (text as DescribedNode).pmViewDesc?.node;
+  if (node?.isText && node.text !== text.nodeValue && node.text != null) {
+    rewrite(view, text, node.text);
+  }
+}
 
 /**
  * While the person composes with an input method, a change of someone else
@@ -776,7 +817,11 @@ type ViewInternals = {
  * in what is inserted at its start, so the input method would replace that
  * text with its own. Otherwise the composition ends as it did before.
  */
-function keepComposition(view: EditorView, before: Node, tr: Transaction) {
+function keepComposition(
+  view: EditorView,
+  before: Node,
+  tr: Transaction,
+): Text | undefined {
   const selection = (view.root as Document).getSelection?.();
   const text = selection?.focusNode;
   if (
@@ -856,20 +901,8 @@ function keepComposition(view: EditorView, before: Node, tr: Transaction) {
   if (edit.index === offset || (edit.index < composedEnd && editEnd > offset)) {
     return;
   }
-  // Inserted first, then deleted: a range's start at the end of what is
-  // deleted goes to the deletion's start, which is then after what was
-  // inserted, so the composition never takes in the other's text.
-  const write = () => {
-    const node = text as Text;
-    node.insertData(edit.index, edit.insert);
-    node.deleteData(edit.index + edit.insert.length, edit.remove);
-  };
-  const observer = (view as unknown as ViewInternals).domObserver;
-  if (observer) {
-    observer.stopped(write);
-  } else {
-    write();
-  }
+  rewrite(view, text as Text, now);
+  return text as Text;
 }
 
 /**

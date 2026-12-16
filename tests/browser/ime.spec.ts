@@ -76,6 +76,48 @@ test.describe("input methods", () => {
   );
 
   bothOrders(
+    "the other types in the same line, their caret shown, mid-composition",
+    async (open) => {
+      // The other's caret cuts the line's text where they type.
+      const room = await open(page(p("one two"), p("end")));
+      const [a, b] = room.people;
+      await a.caret("one two|");
+      await b.caret("o|ne");
+      await room.deliver(b, a);
+      await a.compose("に");
+      await a.compose("にほ");
+      await b.type("BB");
+      await room.deliver(b, a);
+      await a.compose("にほん");
+      await a.commit("日本");
+      await room.agree("then", {
+        A: ["oBBne two日本|", "end"],
+        B: ["oBB|ne two日本", "end"],
+      });
+    },
+  );
+
+  bothOrders(
+    "the other types after the composition, their caret shown, mid-composition",
+    async (open) => {
+      const room = await open(page(p("one two"), p("end")));
+      const [a, b] = room.people;
+      await a.caret("one |two");
+      await b.caret("two|");
+      await room.deliver(b, a);
+      await a.compose("か");
+      await b.type("BB");
+      await room.deliver(b, a);
+      await a.compose("かな");
+      await a.commit("仮名");
+      await room.agree("then", {
+        A: ["one 仮名|twoBB", "end"],
+        B: ["one 仮名twoBB|", "end"],
+      });
+    },
+  );
+
+  bothOrders(
     "the other types in the same line, after the composition, mid-composition",
     async (open) => {
       const room = await open(page(p("one two"), p("end")));
