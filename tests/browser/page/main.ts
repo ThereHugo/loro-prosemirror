@@ -4,7 +4,7 @@
 import { LoroDoc, UndoManager } from "loro-crdt";
 import { baseKeymap, toggleMark } from "prosemirror-commands";
 import { keymap } from "prosemirror-keymap";
-import { type Mark, Node, Schema } from "prosemirror-model";
+import { Fragment, type Mark, Node, Schema } from "prosemirror-model";
 import {
   liftListItem,
   sinkListItem,
@@ -67,8 +67,14 @@ const schema = new Schema({
     text: { group: "inline" },
   },
   marks: {
-    bold: { parseDOM: [{ tag: "strong" }], toDOM: () => ["strong", 0] },
-    italic: { parseDOM: [{ tag: "em" }], toDOM: () => ["em", 0] },
+    bold: {
+      parseDOM: [{ tag: "strong" }, { tag: "b" }],
+      toDOM: () => ["strong", 0],
+    },
+    italic: {
+      parseDOM: [{ tag: "em" }, { tag: "i" }],
+      toDOM: () => ["em", 0],
+    },
     // Not inclusive: what is typed at its end is not part of it.
     link: {
       attrs: { href: {} },
@@ -126,6 +132,80 @@ const moveBlock =
     }
     return true;
   };
+
+/**
+ * A drag of a block by the mouse, as an editor's handle does it, with Alt
+ * held over the text: the block pressed (by the rule of `moveBlock`) goes
+ * before or after the block it is let go over, by the half of it, among
+ * the target's siblings when their parent takes it. The same node is put
+ * back, so that the binding can tell a move.
+ */
+const blockOf = (pos: number): { start: number; depth: number } | null => {
+  const $pos = view.state.doc.resolve(pos);
+  let depth = $pos.depth;
+  if (
+    depth > 1 &&
+    $pos.node(depth - 1).type === schema.nodes.listItem &&
+    $pos.index(depth - 1) === 0
+  ) {
+    depth--;
+  }
+  return depth < 1 ? null : { start: $pos.before(depth), depth };
+};
+function dragBlocks(root: HTMLElement): void {
+  let from: number | null = null;
+  // Heard first, and kept from the editor: its own press would select.
+  root.addEventListener(
+    "mousedown",
+    (event) => {
+      if (!event.altKey) {
+        return;
+      }
+      event.stopPropagation();
+      const found = view.posAtCoords({
+        left: event.clientX,
+        top: event.clientY,
+      });
+      from = found ? (blockOf(found.pos)?.start ?? null) : null;
+      event.preventDefault();
+    },
+    { capture: true },
+  );
+  root.addEventListener("mouseup", (event) => {
+    const start = from;
+    from = null;
+    if (start == null || !event.altKey) {
+      return;
+    }
+    const found = view.posAtCoords({ left: event.clientX, top: event.clientY });
+    const target = found ? blockOf(found.pos) : null;
+    const block = view.state.doc.nodeAt(start);
+    if (!target || !block || target.start === start) {
+      return;
+    }
+    const node = view.state.doc.nodeAt(target.start)!;
+    const box = (
+      view.nodeDOM(target.start) as HTMLElement
+    ).getBoundingClientRect();
+    const to =
+      event.clientY < box.top + box.height / 2
+        ? target.start
+        : target.start + node.nodeSize;
+    const $to = view.state.doc.resolve(to);
+    if (
+      (to > start && to < start + block.nodeSize) ||
+      !$to.parent.canReplace($to.index(), $to.index(), Fragment.from(block))
+    ) {
+      return;
+    }
+    const tr = view.state.tr.delete(start, start + block.nodeSize);
+    const at = tr.mapping.map(to);
+    tr.insert(at, block);
+    tr.setSelection(TextSelection.near(tr.doc.resolve(at + 1)));
+    view.dispatch(tr);
+    event.preventDefault();
+  });
+}
 
 const keys = keymap({
   "Mod-z": undo,
@@ -420,7 +500,68 @@ function start(options: StartOptions): void {
   view = new EditorView(document.querySelector("#editor"), {
     state: EditorState.create({ schema, plugins }),
   });
+  dragBlocks(view.dom);
   view.focus();
+}
+
+// --- An input method, as a browser drives one -------------------------------
+
+/** The text being composed: a live range, which follows edits around it. */
+let composition: { range: Range; text: string } | null = null;
+
+function compose(text: string, commit: boolean): void {
+  const target = view.dom;
+  const live =
+    composition != null &&
+    composition.range.startContainer.isConnected &&
+    composition.range.toString() === composition.text;
+  if (!live) {
+    // A new composition, at the caret.
+    composition = null;
+    target.dispatchEvent(
+      new CompositionEvent("compositionstart", { data: "", bubbles: true }),
+    );
+    const selection = document.getSelection()!;
+    let node = selection.focusNode!;
+    let offset = selection.focusOffset;
+    if (!(node instanceof Text)) {
+      // In an empty block, or between two elements: a text node of its own.
+      const made = document.createTextNode("");
+      node.insertBefore(made, node.childNodes[offset] ?? null);
+      node = made;
+      offset = 0;
+    }
+    const range = document.createRange();
+    range.setStart(node, offset);
+    range.setEnd(node, offset);
+    composition = { range, text: "" };
+  }
+  const { range } = composition!;
+  const node = range.startContainer as Text;
+  const offset = range.startOffset;
+  node.replaceData(offset, composition!.text.length, text);
+  range.setStart(node, offset);
+  range.setEnd(node, offset + text.length);
+  composition!.text = text;
+  const selection = document.getSelection()!;
+  selection.collapse(node, offset + text.length);
+  target.dispatchEvent(
+    new CompositionEvent("compositionupdate", { data: text, bubbles: true }),
+  );
+  target.dispatchEvent(
+    new InputEvent("input", {
+      data: text,
+      inputType: commit ? "insertFromComposition" : "insertCompositionText",
+      isComposing: !commit,
+      bubbles: true,
+    }),
+  );
+  if (commit) {
+    composition = null;
+    target.dispatchEvent(
+      new CompositionEvent("compositionend", { data: text, bubbles: true }),
+    );
+  }
 }
 
 function see(): Seen {
@@ -556,6 +697,20 @@ const harness: Harness = {
     const rect = view.coordsAtPos(pos);
     return { x: rect.left, top: rect.top, bottom: rect.bottom };
   },
+  paste: (data) => {
+    const transfer = new DataTransfer();
+    for (const [type, value] of Object.entries(data)) {
+      transfer.setData(type, value);
+    }
+    view.dom.dispatchEvent(
+      new ClipboardEvent("paste", {
+        clipboardData: transfer,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  },
+  compose,
   settle: () =>
     new Promise((resolve) => {
       setTimeout(() => {

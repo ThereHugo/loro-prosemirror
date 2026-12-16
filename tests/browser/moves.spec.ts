@@ -111,3 +111,78 @@ for (const [where, cursorsFirst] of [
     });
   });
 }
+
+// A block dragged with the mouse, as an editor's handle drags it (the test
+// page drags with Alt held): one move of the block, past several others or
+// into another list, while the other types in it.
+
+bothOrders(
+  "a paragraph dragged past two blocks while the other types in it",
+  async (open) => {
+    const room = await open(
+      page(p("alpha"), p("bravo"), p("charlie"), p("delta")),
+    );
+    const [a, b] = room.people;
+    await b.caret("alpha|");
+    await a.caret("delta|");
+    await a.drag("alpha", "charlie", "after");
+    await b.type("BB");
+    await room.agree("then", {
+      A: byStore(
+        ["bravo", "charlie", "|alpha", "delta"],
+        ["bravo", "charlie", "|alphaBB", "delta"],
+      ),
+      B: byStore(
+        ["bravo", "charlie", "alpha", "|delta"],
+        ["bravo", "charlie", "alphaBB|", "delta"],
+      ),
+    });
+  },
+);
+
+bothOrders(
+  "an item dragged into another list while the other types in it",
+  async (open) => {
+    const room = await open(
+      page(ul("one", "two"), p("between"), ul("three", "four")),
+    );
+    const [a, b] = room.people;
+    await b.caret("two|");
+    await a.caret("between|");
+    await a.drag("two", "four", "before");
+    await b.type("BB");
+    await room.agree("then", {
+      A: byStore(
+        ["- one", "between", "- three", "- |two", "- four"],
+        ["- one", "between", "- three", "- |twoBB", "- four"],
+      ),
+      B: byStore(
+        ["- one", "between", "- three", "- two", "- four|"],
+        ["- one", "between", "- three", "- twoBB|", "- four"],
+      ),
+    });
+  },
+);
+
+bothOrders("a drag undone after the other typed in the block", async (open) => {
+  const room = await open(page(p("alpha"), p("bravo"), p("charlie")));
+  const [a, b] = room.people;
+  await a.caret("charlie|");
+  await a.drag("alpha", "charlie", "after");
+  await room.sync();
+  await b.caret("alpha|");
+  await b.type("BB");
+  await room.sync();
+  await a.press("Mod+z");
+  // The caret goes back where it was before the drag.
+  await room.agree("then", {
+    A: byStore(
+      ["alpha", "bravo", "charlie|"],
+      ["alphaBB", "bravo", "charlie|"],
+    ),
+    B: byStore(
+      ["alpha", "bravo", "charlie|"],
+      ["alphaBB|", "bravo", "charlie"],
+    ),
+  });
+});

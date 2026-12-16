@@ -4,7 +4,7 @@ import {
   type LoroMap,
   LoroTree,
 } from "loro-crdt";
-import { Fragment, type Node, Slice } from "prosemirror-model";
+import { Fragment, Mark, type Node, Slice } from "prosemirror-model";
 import {
   type EditorState,
   Plugin,
@@ -74,6 +74,21 @@ export const LoroSyncPlugin = (props: LoroSyncPluginProps): Plugin => {
       editable: (state) => {
         const syncState = loroSyncPluginKey.getState(state);
         return syncState?.snapshot == null;
+      },
+      // What the input method is composing, for `keepComposition`.
+      handleDOMEvents: {
+        compositionstart: (view) => {
+          COMPOSED.set(view, "");
+          return false;
+        },
+        compositionupdate: (view, event) => {
+          COMPOSED.set(view, event.data ?? "");
+          return false;
+        },
+        compositionend: (view) => {
+          COMPOSED.delete(view);
+          return false;
+        },
       },
     },
     state: {
@@ -727,7 +742,134 @@ function showLoroEvent(view: EditorView, event: LoroEventBatch) {
   tr.setMeta(loroSyncPluginKey, {
     type: "non-local-updates",
   });
+  if (view.composing) {
+    keepComposition(view, editorState.doc, tr);
+  }
   view.dispatch(tr);
+}
+
+/** The text an input method is composing in each view, while it does. */
+const COMPOSED = new WeakMap<EditorView, string>();
+
+/** What `keepComposition` reads of ProseMirror's view, which it does not export. */
+type ViewInternals = {
+  domObserver?: { stopped: (f: () => void) => void };
+};
+
+/**
+ * While the person composes with an input method, a change of someone else
+ * in the text node being composed in would be drawn by ProseMirror by
+ * setting that node's whole text, which ends the composition in the
+ * browser: what was composed so far stays as text, and the input method
+ * starts again after it, so that it is written twice. The change is made to
+ * that text node in place here instead, before the transaction is
+ * dispatched, by inserting and deleting only what changed: the browser's
+ * composition, a range in that node, follows it as ranges follow edits. The
+ * view then finds the node already showing its new text and leaves it, as
+ * it leaves a node being composed in when its text is found in the block.
+ *
+ * Only when the node shows exactly what the editor held, so that no change
+ * of the person's own is waiting to be read from it, and the change keeps
+ * it one run of text with the same marks. And not when someone else's text
+ * comes exactly where the composition starts: a range takes in what is
+ * inserted at its start, so the input method would replace that text with
+ * its own. Otherwise the composition ends as it did before.
+ */
+function keepComposition(view: EditorView, before: Node, tr: Transaction) {
+  const selection = (view.root as Document).getSelection?.();
+  const text = selection?.focusNode;
+  if (
+    text == null ||
+    text.nodeType !== 3 ||
+    !view.dom.contains(text) ||
+    !tr.docChanged
+  ) {
+    return;
+  }
+  let start: number;
+  try {
+    start = view.posAtDOM(text, 0);
+  } catch {
+    return;
+  }
+  const shown = text.nodeValue ?? "";
+  const end = start + shown.length;
+  const composed = COMPOSED.get(view);
+  const caret = selection!.focusOffset;
+  const offset =
+    composed == null
+      ? -1
+      : shown.slice(caret - composed.length, caret) === composed
+        ? caret - composed.length
+        : shown.lastIndexOf(composed, caret);
+  if (offset < 0) {
+    return;
+  }
+  const composing = start + offset;
+  if (
+    tr.mapping.mapResult(composing, -1).pos !==
+    tr.mapping.mapResult(composing, 1).pos
+  ) {
+    return;
+  }
+  const $start = before.resolve(start);
+  if (
+    !$start.parent.isTextblock ||
+    end > $start.end() ||
+    before.textBetween(start, end) !== shown
+  ) {
+    return;
+  }
+  const marks = $start.marks();
+  const from = tr.mapping.mapResult(start, -1);
+  const to = tr.mapping.mapResult(end, 1);
+  if (from.deletedAcross || to.deletedAcross || to.pos < from.pos) {
+    return;
+  }
+  const $from = tr.doc.resolve(from.pos);
+  if (!$from.parent.isTextblock || to.pos > $from.end()) {
+    return;
+  }
+  let sameRun = true;
+  tr.doc.nodesBetween(from.pos, to.pos, (node) => {
+    if (node.isInline && (!node.isText || !Mark.sameSet(node.marks, marks))) {
+      sameRun = false;
+    }
+    return !node.isInline;
+  });
+  const now = tr.doc.textBetween(from.pos, to.pos);
+  if (!sameRun || now === shown) {
+    return;
+  }
+  let head = 0;
+  while (
+    head < shown.length &&
+    head < now.length &&
+    shown.charCodeAt(head) === now.charCodeAt(head)
+  ) {
+    head++;
+  }
+  let tail = 0;
+  while (
+    tail < shown.length - head &&
+    tail < now.length - head &&
+    shown.charCodeAt(shown.length - 1 - tail) ===
+      now.charCodeAt(now.length - 1 - tail)
+  ) {
+    tail++;
+  }
+  const write = () =>
+    (text as Text).replaceData(
+      head,
+      shown.length - head - tail,
+      now.slice(head, now.length - tail),
+    );
+  const observer = (view as unknown as ViewInternals).domObserver;
+  if (observer) {
+    observer.stopped(write);
+  } else {
+    write();
+  }
 }
 
 /**

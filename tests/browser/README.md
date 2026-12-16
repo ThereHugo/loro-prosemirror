@@ -2,14 +2,18 @@
 
 These tests run the plugins under a real ProseMirror editor in a real browser,
 with two people on one document. They cover marks, lists, undo and redo from
-the keyboard, and the cursor of the other person.
+the keyboard, the cursor of the other person, a block dragged with the mouse,
+paste, and input methods (a composition, as in Japanese or with dead keys).
+They run in Chromium, Firefox and WebKit.
 
 ```bash
 pnpm test:browser
 ```
 
-The first time, download the browser with `pnpm exec playwright install chromium`,
-or point `PLAYWRIGHT_CHROMIUM_PATH` at a Chromium you already have.
+The first time, download the browsers with `pnpm exec playwright install`, or
+point `PLAYWRIGHT_CHROMIUM_PATH`, `PLAYWRIGHT_FIREFOX_PATH` and
+`PLAYWRIGHT_WEBKIT_PATH` at browsers you already have. `--project chromium`
+runs one engine.
 
 ## How they work
 
@@ -23,6 +27,21 @@ or point `PLAYWRIGHT_CHROMIUM_PATH` at a Chromium you already have.
   moment, and an update can arrive late, twice, or before another.
 - Nothing is mocked. The editor, the Loro document, the undo manager and the
   cursor store are the real ones.
+
+What differs by engine:
+
+- Keys sent all at once (`burst`) need Chromium's DevTools protocol: those
+  tests are skipped in Firefox and WebKit.
+- A composition is sent through the DevTools protocol in Chromium, as an
+  input method sends it. Firefox and WebKit have no such way from a test:
+  the page plays it with the same DOM changes and events
+  (`compositionstart`, `compositionupdate`, `beforeinput`, `input`,
+  `compositionend`), which is what ProseMirror reads.
+- A paste goes through the clipboard and `Mod+v` where the browser lets a
+  test write it (Chromium), and through a `paste` event with the same data
+  elsewhere.
+- A drag is the page's own (`page/main.ts`), with Alt held, as an editor's
+  handle would drag: one move of the same node, before or after a block.
 
 `people.ts` holds the helpers. `Room.agree` delivers everything, then checks
 what each person sees and that nothing is wrong in general: the screen shows
@@ -68,6 +87,14 @@ changes made at two places has one such place, that of its first change. And
 when loro-crdt passes over a redo step that would change nothing and does the
 next one, the place kept with that next step is not used: the redo goes by
 the caret as it is.
+
+A composition under way in a line where the other types has its own case.
+While someone composes, the plugin writes the other's change into the text
+the input method holds instead of drawing the line again, which would write
+the composed text twice. When the other's text lands exactly where the
+composition starts, it cannot tell the two apart, and draws the line again:
+then the person composing may see what they compose twice, until the
+composition ends (`ime.spec.ts`, the test of that case).
 
 Content that a person's schema cannot show (a block type, an inline node or
 a mark from another version of the app) is covered by the unit tests in

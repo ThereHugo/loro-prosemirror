@@ -46,7 +46,10 @@ export default class TranscriptReporter implements Reporter {
     this.entries.push({
       file: basename(test.titlePath()[2] ?? test.location.file),
       order: this.order.get(test.id) ?? 0,
-      title: test.titlePath().slice(3).join(" › "),
+      // The engine first: each test runs in three.
+      title: [test.titlePath()[1], ...test.titlePath().slice(3)]
+        .filter(Boolean)
+        .join(" › "),
       status: result.status,
       expected: test.expectedStatus,
       body: attached?.body?.toString("utf8") ?? "",

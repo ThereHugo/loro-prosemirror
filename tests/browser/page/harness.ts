@@ -70,4 +70,18 @@ export type Harness = {
   coords(pos: number): { x: number; top: number; bottom: number };
   /** Resolves once the timers and the frame that were pending have run. */
   settle(): Promise<void>;
+  /**
+   * The paste event a browser sends for a paste of `data` (type to value),
+   * for an engine that does not let a page write the clipboard.
+   */
+  paste(data: { [type: string]: string }): void;
+  /**
+   * An input method's composition, as a browser does it, for an engine whose
+   * input method Playwright cannot drive (Firefox, WebKit): the text being
+   * composed is written into the text at the caret, with the composition
+   * events and the input events around it. `commit` ends it. A composition
+   * the browser would have ended, its text node rewritten by the editor,
+   * starts again at the caret, as an input method then does.
+   */
+  compose(text: string, commit: boolean): void;
 };

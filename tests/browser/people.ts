@@ -261,6 +261,113 @@ export class Person {
   }
 
   /**
+   * Paste `data` (type to value): through the system clipboard and Mod+v
+   * where the page may write the clipboard (Chromium), else as the paste
+   * event the browser would send.
+   */
+  async paste(data: { [type: string]: string }): Promise<void> {
+    let how = "";
+    try {
+      await this.page.evaluate(async (content) => {
+        const item = new ClipboardItem(
+          Object.fromEntries(
+            Object.entries(content).map(([type, value]) => [
+              type,
+              new Blob([value], { type }),
+            ]),
+          ),
+        );
+        await navigator.clipboard.write([item]);
+      }, data);
+      await this.page.keyboard.press("ControlOrMeta+v");
+    } catch {
+      how = " (as a paste event: the clipboard cannot be written here)";
+      await this.page.evaluate((content) => {
+        window.harness.paste(content);
+      }, data);
+    }
+    this.story.say(`${this.name}  pastes ${JSON.stringify(data)}${how}`);
+  }
+
+  /**
+   * Compose `text` with an input method, without committing it; `commit`
+   * ends the composition with its text. In Chromium through its own input
+   * method interface; in Firefox and WebKit, whose input methods Playwright
+   * cannot drive, the page writes the composition as a browser does (see
+   * `compose` in page/main.ts).
+   */
+  async compose(text: string, commit = false): Promise<void> {
+    if (this.engine() === "chromium") {
+      const session = await this.page.context().newCDPSession(this.page);
+      await (commit
+        ? session.send("Input.insertText", { text })
+        : session.send("Input.imeSetComposition", {
+            text,
+            selectionStart: text.length,
+            selectionEnd: text.length,
+          }));
+      await session.detach();
+    } else {
+      await this.page.evaluate(
+        ([composed, ends]) => window.harness.compose(composed, ends),
+        [text, commit] as const,
+      );
+    }
+    this.story.say(
+      `${this.name}  ${commit ? "commits" : "composes"} ${JSON.stringify(text)}`,
+    );
+  }
+
+  async commit(text: string): Promise<void> {
+    await this.compose(text, true);
+  }
+
+  /**
+   * Drag the block holding `from` (a snippet that is once on the page) with
+   * the mouse, Alt held, and let it go over the block holding `to`, in its
+   * upper half (`before`) or lower half (`after`).
+   */
+  async drag(
+    from: string,
+    to: string,
+    side: "before" | "after",
+  ): Promise<void> {
+    const point = async (
+      snippet: string,
+      where: "middle" | "before" | "after",
+    ) => {
+      const at = await this.locate(`${snippet}|`, "|");
+      const { x, top, bottom } = await this.page.evaluate(
+        (pos) => window.harness.coords(pos),
+        at - 1,
+      );
+      const y =
+        where === "before"
+          ? top + 1
+          : where === "after"
+            ? bottom - 1
+            : (top + bottom) / 2;
+      return { x, y };
+    };
+    const start = await point(from, "middle");
+    const end = await point(to, side);
+    await this.page.keyboard.down("Alt");
+    await this.page.mouse.move(start.x, start.y);
+    await this.page.mouse.down();
+    await this.page.mouse.move(end.x, end.y, { steps: 4 });
+    await this.page.mouse.up();
+    await this.page.keyboard.up("Alt");
+    this.story.say(
+      `${this.name}  drags the block of ${JSON.stringify(from)} ${side} the block of ${JSON.stringify(to)}`,
+    );
+  }
+
+  /** The engine this person's page runs in. */
+  engine(): string | undefined {
+    return this.page.context().browser()?.browserType().name();
+  }
+
+  /**
    * The browser's own undo or redo, as its Edit menu or context menu sends
    * it: an input event, with no key. Whether the editor took it.
    */
@@ -292,8 +399,17 @@ export class Person {
    * handles one after the other without running a timer in between: a
    * browser serves the input that is waiting before the timers that are due.
    * Each key is a letter, or a letter with `Mod` and `Shift`.
+   *
+   * Chromium only: the keys go through its DevTools protocol, all sent
+   * before the first is handled. Firefox and WebKit have no such way in
+   * Playwright (each key is sent once the one before is handled), so a test
+   * that bursts is skipped there.
    */
   async burst(...keys: string[]): Promise<void> {
+    base.skip(
+      this.engine() !== "chromium",
+      "keys sent at once need Chromium's DevTools protocol",
+    );
     const session = await this.page.context().newCDPSession(this.page);
     const mod = process.platform === "darwin" ? "Meta" : "Control";
     const sent: Promise<unknown>[] = [];
@@ -683,7 +799,13 @@ async function openRoom(
   const people: Person[] = [];
   let snapshot: string | null = null;
   for (const [index, name] of names.entries()) {
-    const context = await browser.newContext();
+    // Chromium lets a page write the clipboard only with this permission;
+    // the other two engines have no such permission to grant.
+    const context = await browser.newContext(
+      browser.browserType().name() === "chromium"
+        ? { permissions: ["clipboard-read", "clipboard-write"] }
+        : {},
+    );
     contexts.push(context);
     const tab = await context.newPage();
     const person = new Person(name, tab, story);
