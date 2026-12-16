@@ -160,6 +160,24 @@ test.describe("input methods", () => {
     },
   );
 
+  bothOrders(
+    "the other replaces the text just before the composition",
+    async (open) => {
+      // What the other wrote must stay out of the composition: the
+      // composition's start follows a deletion that ends there.
+      const room = await open(page(p("one two")));
+      const [a, b] = room.people;
+      await a.caret("one |two");
+      await b.select("one[ ]two");
+      await a.compose("か");
+      await b.type("X");
+      await room.deliver(b, a);
+      await a.compose("かな");
+      await a.commit("仮名");
+      await room.agree("then", { A: ["oneX仮名|two"], B: ["oneX|仮名two"] });
+    },
+  );
+
   bothOrders("the other types in the composition", async (open) => {
     // The composition ends: what was composed so far stays, with the
     // other's letter in it, and the input method starts again after it.

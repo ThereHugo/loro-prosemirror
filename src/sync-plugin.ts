@@ -853,15 +853,17 @@ function keepComposition(view: EditorView, before: Node, tr: Transaction) {
   const edit = simpleDiffString(shown, now);
   const editEnd = edit.index + edit.remove;
   const composedEnd = offset + composed!.length;
-  if (
-    edit.index === offset ||
-    (edit.index < composedEnd && editEnd > offset) ||
-    (edit.remove === 0 && edit.index > offset && edit.index < composedEnd)
-  ) {
+  if (edit.index === offset || (edit.index < composedEnd && editEnd > offset)) {
     return;
   }
-  const write = () =>
-    (text as Text).replaceData(edit.index, edit.remove, edit.insert);
+  // Inserted first, then deleted: a range's start at the end of what is
+  // deleted goes to the deletion's start, which is then after what was
+  // inserted, so the composition never takes in the other's text.
+  const write = () => {
+    const node = text as Text;
+    node.insertData(edit.index, edit.insert);
+    node.deleteData(edit.index + edit.insert.length, edit.remove);
+  };
   const observer = (view as unknown as ViewInternals).domObserver;
   if (observer) {
     observer.stopped(write);
