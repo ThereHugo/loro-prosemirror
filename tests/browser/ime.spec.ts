@@ -138,6 +138,48 @@ test.describe("input methods", () => {
     },
   );
 
+  bothOrders(
+    "the other types just before the composition what comes before it",
+    async (open) => {
+      // Comparing the texts would put the other's space at the
+      // composition's start, where the input method would take it: the
+      // composition ends instead, as when the other types at its place.
+      const room = await open(page(p("one two")));
+      const [a, b] = room.people;
+      await a.caret("one |two");
+      await b.caret("one| two");
+      await a.compose("か");
+      await b.type(" ");
+      await room.deliver(b, a);
+      await a.compose("かな");
+      await a.commit("仮名");
+      await room.agree("then", {
+        A: ["one  か仮名|two"],
+        B: ["one | か仮名two"],
+      });
+    },
+  );
+
+  bothOrders("the other types in the composition", async (open) => {
+    // The composition ends: what was composed so far stays, with the
+    // other's letter in it, and the input method starts again after it.
+    const room = await open(page(p("one two")));
+    const [a, b] = room.people;
+    await a.caret("one two|");
+    await a.compose("に");
+    await a.compose("にほ");
+    await room.deliver(a, b);
+    await b.caret("twoに|ほ");
+    await b.type("X");
+    await room.deliver(b, a);
+    await a.compose("にほん");
+    await a.commit("日本");
+    await room.agree("then", {
+      A: ["one twoにXほ日本|"],
+      B: ["one twoにX|ほ日本"],
+    });
+  });
+
   bothOrders("the other deletes the line being composed in", async (open) => {
     // What is composed lands where the caret went: the start of the next line.
     const room = await open(page(p("one"), p("two"), p("three")));

@@ -91,10 +91,16 @@ the caret as it is.
 A composition under way in a line where the other types has its own case.
 While someone composes, the plugin writes the other's change into the text
 the input method holds instead of drawing the line again, which would write
-the composed text twice. When the other's text lands exactly where the
-composition starts, it cannot tell the two apart, and draws the line again:
-then the person composing may see what they compose twice, until the
-composition ends (`ime.spec.ts`, the test of that case).
+the composed text twice. When the other's change comes where the
+composition starts, in it or across it, the input method would take the
+other's text as its own: the plugin draws the line again then, as before,
+and part of the composition stays twice (`か仮名` where `仮名` was
+composed), in the document too, with nothing of the other's lost
+(`ime.spec.ts`: the other types at the place of the composition, just
+before it, and in it). Outside Chromium the composition is played by the
+page as a DOM range, which follows an edit as the plugin expects; whether
+Safari's own input methods follow it the same way is not tested here, and
+is to be tried by hand.
 
 Content that a person's schema cannot show (a block type, an inline node or
 a mark from another version of the app) is covered by the unit tests in

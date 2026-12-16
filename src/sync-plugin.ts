@@ -1,3 +1,4 @@
+import { simpleDiffString } from "lib0/diff";
 import {
   type Cursor,
   type LoroEventBatch,
@@ -770,10 +771,10 @@ type ViewInternals = {
  *
  * Only when the node shows exactly what the editor held, so that no change
  * of the person's own is waiting to be read from it, and the change keeps
- * it one run of text with the same marks. And not when someone else's text
- * comes exactly where the composition starts: a range takes in what is
- * inserted at its start, so the input method would replace that text with
- * its own. Otherwise the composition ends as it did before.
+ * it one run of text with the same marks. And not when someone else's
+ * change comes at the composition's start, in it or across it: a range takes
+ * in what is inserted at its start, so the input method would replace that
+ * text with its own. Otherwise the composition ends as it did before.
  */
 function keepComposition(view: EditorView, before: Node, tr: Transaction) {
   const selection = (view.root as Document).getSelection?.();
@@ -805,10 +806,16 @@ function keepComposition(view: EditorView, before: Node, tr: Transaction) {
   if (offset < 0) {
     return;
   }
+  // Nothing of someone else's may come at the composition's start or in it,
+  // nor take any of it away.
   const composing = start + offset;
+  const first = tr.mapping.mapResult(composing, -1);
+  const last = tr.mapping.mapResult(composing + composed!.length, -1);
   if (
-    tr.mapping.mapResult(composing, -1).pos !==
-    tr.mapping.mapResult(composing, 1).pos
+    first.pos !== tr.mapping.mapResult(composing, 1).pos ||
+    first.deletedAcross ||
+    last.deletedAcross ||
+    last.pos - first.pos !== composed!.length
   ) {
     return;
   }
@@ -820,7 +827,7 @@ function keepComposition(view: EditorView, before: Node, tr: Transaction) {
   ) {
     return;
   }
-  const marks = $start.marks();
+  const marks = before.nodeAt(start)?.marks ?? [];
   const from = tr.mapping.mapResult(start, -1);
   const to = tr.mapping.mapResult(end, 1);
   if (from.deletedAcross || to.deletedAcross || to.pos < from.pos) {
@@ -841,29 +848,20 @@ function keepComposition(view: EditorView, before: Node, tr: Transaction) {
   if (!sameRun || now === shown) {
     return;
   }
-  let head = 0;
-  while (
-    head < shown.length &&
-    head < now.length &&
-    shown.charCodeAt(head) === now.charCodeAt(head)
+  // The edit is placed by comparing the texts, which can put it elsewhere
+  // than where it was made when characters repeat: checked again here.
+  const edit = simpleDiffString(shown, now);
+  const editEnd = edit.index + edit.remove;
+  const composedEnd = offset + composed!.length;
+  if (
+    edit.index === offset ||
+    (edit.index < composedEnd && editEnd > offset) ||
+    (edit.remove === 0 && edit.index > offset && edit.index < composedEnd)
   ) {
-    head++;
-  }
-  let tail = 0;
-  while (
-    tail < shown.length - head &&
-    tail < now.length - head &&
-    shown.charCodeAt(shown.length - 1 - tail) ===
-      now.charCodeAt(now.length - 1 - tail)
-  ) {
-    tail++;
+    return;
   }
   const write = () =>
-    (text as Text).replaceData(
-      head,
-      shown.length - head - tail,
-      now.slice(head, now.length - tail),
-    );
+    (text as Text).replaceData(edit.index, edit.remove, edit.insert);
   const observer = (view as unknown as ViewInternals).domObserver;
   if (observer) {
     observer.stopped(write);
