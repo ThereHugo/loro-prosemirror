@@ -771,43 +771,35 @@ describe("inline nodes", () => {
       ).toEqual([{ type: "mention", attrs: { name: "B" } }]);
     });
 
-    it("shows an inline node in a block that cannot hold it as its character, and keeps its style and marks", () => {
+    it("keeps in Loro, not shown, a block that cannot hold the inline node it has", () => {
       const [a] = pair();
-      a.fill(schema.node("codeBlock", null, [schema.text("abcd")]));
-      const loroText = (
-        (readKids(a.doc.getMap("doc"), true)!.toArray()[0] as LoroMap).get(
-          "children",
-        ) as LoroList
-      ).get(0) as LoroText;
+      a.fill(p("x"), schema.node("codeBlock", null, [schema.text("abcd")]));
+      expect(a.state.doc.childCount).toBe(2);
+      const code = (replica: Replica): LoroText =>
+        (
+          (
+            readKids(replica.doc.getMap("doc"), true)!.toArray()[1] as LoroMap
+          ).get("children") as LoroList
+        ).get(0) as LoroText;
       // Another version of the app, whose code blocks take mentions.
-      loroText.insert(2, NODE);
-      loroText.mark({ start: 2, end: 3 }, "inlineNode", {
+      code(a).insert(2, NODE);
+      code(a).mark({ start: 2, end: 3 }, "inlineNode", {
         type: "mention",
         attrs: { name: "m" },
       });
-      loroText.mark({ start: 2, end: 3 }, "bold", {});
       a.doc.commit();
       const fresh = new Replica("c", 99n, {
         from: a.doc.export({ mode: "snapshot" }),
       });
-      expect(fresh.state.doc.firstChild!.type.name).toBe("codeBlock");
-      expect(fresh.state.doc.firstChild!.textContent).toBe(`ab${NODE}cd`);
-      fresh.caretAt(1);
-      fresh.type("X");
+      expect(fresh.state.doc.childCount).toBe(1);
+      fresh.caretAt(2);
+      fresh.type("Y");
       fresh.check("after typing");
-      const stored = (
-        (readKids(fresh.doc.getMap("doc"), true)!.toArray()[0] as LoroMap).get(
-          "children",
-        ) as LoroList
-      ).get(0) as LoroText;
-      expect(stored.toDelta()).toEqual([
-        { insert: "Xab" },
+      expect(code(fresh).toDelta()).toEqual([
+        { insert: "ab" },
         {
           insert: NODE,
-          attributes: {
-            bold: {},
-            inlineNode: { type: "mention", attrs: { name: "m" } },
-          },
+          attributes: { inlineNode: { type: "mention", attrs: { name: "m" } } },
         },
         { insert: "cd" },
       ]);

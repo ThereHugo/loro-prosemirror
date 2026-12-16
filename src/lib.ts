@@ -1579,10 +1579,7 @@ export function createNodeFromLoroObj(
       // deleted one of the last two blocks, and the document is left with
       // none. Keep the node, with what the schema requires added to it.
       try {
-        retval = type.createAndFill(
-          attributes.toJSON(),
-          asTextWhereRefused(type, mappedChildren),
-        );
+        retval = type.createAndFill(attributes.toJSON(), mappedChildren);
       } catch {
         // Not even then, such as without an attribute the type requires.
         retval = null;
@@ -1670,12 +1667,6 @@ function createChildrenFromLoro(
   let hidden: Set<ContainerID> | null = null;
   const add = (built: Node | Node[] | null, id: ContainerID) => {
     if (Array.isArray(built)) {
-      // A text's nodes, read now or kept from the editor's last write.
-      for (const node of built) {
-        if (!node.isText) {
-          readFromText.add(node);
-        }
-      }
       nodes.push(...built);
     } else if (built != null) {
       nodes.push(built);
@@ -1991,22 +1982,10 @@ function diffTextStyles(
         );
       }
     } else if (length > 0) {
-      // An inline node shown as its character, in a block that cannot hold
-      // it (`asTextWhereRefused`), keeps the marks the block does not show.
-      // A node this schema does not have is text, whose marks are its own.
-      const shownAsText =
-        contentRun.attributes[INLINE_NODE_KEY] == null &&
-        inlineNodeOf(
-          schema,
-          currentRun.attributes?.[INLINE_NODE_KEY],
-          Mark.none,
-        ) != null &&
-        /^\ufffc+$/.test(currentRun.insert.slice(iUsed, iUsed + length));
       const patch = attributesPatch(
         schema,
         currentRun.attributes ?? {},
         withStoredAttrs(currentRun.attributes, contentRun.attributes),
-        shownAsText,
       );
       styles.push(
         patch != null
@@ -2035,13 +2014,12 @@ function diffTextStyles(
 
 /**
  * Computes the attribute changes that turn `current` into `wanted`, or null
- * if they are already equal. With `keep`, only adds: nothing is removed.
+ * if they are already equal.
  */
 function attributesPatch(
   schema: Schema,
   current: { [key: string]: Value | Attrs },
   wanted: { [key: string]: Attrs },
-  keep = false,
 ): { [key: string]: Attrs | null } | null {
   let patch: { [key: string]: Attrs | null } | null = null;
   for (const [key, attrs] of Object.entries(wanted)) {
@@ -2052,7 +2030,7 @@ function attributesPatch(
   }
   // A style this schema cannot show is left as it is: nobody who cannot see
   // it removes it.
-  for (const key of keep ? [] : Object.keys(current)) {
+  for (const key of Object.keys(current)) {
     const mark =
       key in wanted ? null : markFromStyle(schema, key, current[key]);
     if (mark == null || excludedOnNode(schema, wanted, mark)) {
@@ -2093,35 +2071,6 @@ function nodeMarksToAttributes(marks: readonly Mark[]): {
   }
   return pattrs;
 }
-
-/**
- * A block's children with each inline node kept in the text that the
- * block's type refuses (someone turned the block into code while someone
- * else put a node in it) shown as its character, with the marks the block
- * allows: the block is shown, and its text keeps the node's style, and the
- * marks the block refuses (see `diffTextStyles`).
- */
-function asTextWhereRefused(type: NodeType, children: Node[]): Node[] {
-  if (!type.inlineContent) {
-    return children;
-  }
-  return children.map((child) =>
-    readFromText.has(child) && !type.contentMatch.matchType(child.type)
-      ? child.type.schema.text(
-          INLINE_NODE_CHAR,
-          child.marks.filter((mark) => type.allowsMarkType(mark.type)),
-        )
-      : child,
-  );
-}
-
-/**
- * The inline nodes of a LoroText's children (`createChildrenFromLoro`),
- * whatever the store set: only those can be shown as their character, which
- * writes them back as they are. A node kept in a map would be written as
- * text in its place.
- */
-const readFromText = new WeakSet<Node>();
 
 /**
  * The inline node that `INLINE_NODE_CHAR` stands for under the style `value`
