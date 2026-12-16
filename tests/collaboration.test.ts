@@ -531,6 +531,20 @@ describe("inline nodes", () => {
           b.check("typed beside");
         });
 
+        it("shows a block turned into code while the other puts an inline node in it, the node as its character", () => {
+          const [a, b] = pair(aPeer, bPeer);
+          a.fill(p("one two"));
+          settle([a, b]);
+          a.dispatch(a.state.tr.setBlockType(1, 1, schema.nodes.codeBlock));
+          b.dispatch(b.state.tr.insert(1 + 4, mention()));
+          settle([a, b]);
+          expect(a.text).toBe(b.text);
+          expect(a.state.doc.childCount).toBe(1);
+          expect(a.state.doc.firstChild!.textContent).toContain("one");
+          a.check("turned and inserted");
+          b.check("turned and inserted");
+        });
+
         it("keeps both inline nodes that two people insert at the same place", () => {
           const [a, b] = pair(aPeer, bPeer);
           a.fill(p("ab"));
@@ -674,7 +688,8 @@ describe("inline nodes", () => {
       loroText.insert(5, NODE);
       loroText.mark({ start: 5, end: 6 }, "inlineNode", {
         type: "mention",
-        attrs: { name: "ok" },
+        // An attribute of another version of the app.
+        attrs: { name: "ok", id: "42" },
       });
       // A character other than the node's, under its style.
       loroText.mark({ start: 0, end: 1 }, "inlineNode", {
@@ -698,6 +713,25 @@ describe("inline nodes", () => {
       expect(
         delta.toDelta().filter((d) => d.attributes?.inlineNode != null).length,
       ).toBe(4);
+      // The attribute it does not have is kept too, whatever it writes.
+      fresh.dispatch(
+        fresh.state.tr.addMark(
+          1,
+          fresh.state.doc.firstChild!.content.size + 1,
+          schema.marks.bold.create(),
+        ),
+      );
+      fresh.check("after bold");
+      expect(
+        delta
+          .toDelta()
+          .filter(
+            (d) =>
+              (d.attributes?.inlineNode as { attrs?: { name?: string } })?.attrs
+                ?.name === "ok",
+          )
+          .map((d) => d.attributes?.inlineNode),
+      ).toEqual([{ type: "mention", attrs: { name: "ok", id: "42" } }]);
     });
   });
 });

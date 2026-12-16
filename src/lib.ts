@@ -14,7 +14,13 @@ import {
   type TreeID,
   type Value,
 } from "loro-crdt";
-import { type Attrs, Mark, Node, Schema } from "prosemirror-model";
+import {
+  type Attrs,
+  Mark,
+  Node,
+  type NodeType,
+  Schema,
+} from "prosemirror-model";
 import { type EditorState, TextSelection } from "prosemirror-state";
 import type { EditorView } from "prosemirror-view";
 
@@ -95,6 +101,10 @@ function pieceOf(node: Node): {
   attributes[INLINE_NODE_KEY] = { type: node.type.name, attrs: node.attrs };
   return { insert: INLINE_NODE_CHAR, attributes };
 }
+
+/** A node of a run as text: its text, or the character of an inline node. */
+const insertOf = (node: Node): string =>
+  node.isText ? node.text! : INLINE_NODE_CHAR;
 
 /** Whether a node holds blocks: its children are then blocks of their own. */
 const holdsBlocks = (of: { inlineContent: boolean; isLeaf: boolean }) =>
@@ -1569,7 +1579,10 @@ export function createNodeFromLoroObj(
       // deleted one of the last two blocks, and the document is left with
       // none. Keep the node, with what the schema requires added to it.
       try {
-        retval = type.createAndFill(attributes.toJSON(), mappedChildren);
+        retval = type.createAndFill(
+          attributes.toJSON(),
+          asTextWhereRefused(type, mappedChildren),
+        );
       } catch {
         // Not even then, such as without an attribute the type requires.
         retval = null;
@@ -1603,9 +1616,11 @@ export function createNodeFromLoroObj(
           nodes.push(schema.text(text, marks));
         }
       };
-      const inline = () =>
-        inlineNodeOf(schema, delta.attributes?.[INLINE_NODE_KEY], marks);
-      if (!delta.insert.includes(INLINE_NODE_CHAR) || inline() == null) {
+      // One node for every character of the run: nodes are immutable.
+      const inline = delta.insert.includes(INLINE_NODE_CHAR)
+        ? inlineNodeOf(schema, delta.attributes?.[INLINE_NODE_KEY], marks)
+        : null;
+      if (inline == null) {
         pushText(delta.insert);
         continue;
       }
@@ -1615,7 +1630,7 @@ export function createNodeFromLoroObj(
       for (let i = 0; i < delta.insert.length; i++) {
         if (delta.insert[i] === INLINE_NODE_CHAR) {
           pushText(delta.insert.slice(from, i));
-          nodes.push(inline()!);
+          nodes.push(inline);
           from = i + 1;
         }
       }
@@ -1882,6 +1897,33 @@ function clearLoroTexts(texts: LoroText[], mapping: LoroNodeMapping) {
  * holds) as `content` (what ProseMirror wants). The text of both sides must
  * already be equal. Returns null when the styles already agree everywhere.
  */
+/**
+ * The styles `wanted` with an inline node's attributes merged over the ones
+ * stored for the same type: an attribute this schema does not have, which
+ * another version of the app wrote, is kept, as a map's is (`storedAttrs`).
+ */
+function withStoredAttrs(
+  current: { [key: string]: unknown } | undefined,
+  wanted: { [key: string]: Attrs },
+): { [key: string]: Attrs } {
+  const want = wanted[INLINE_NODE_KEY];
+  const have = valueToAttrs(current?.[INLINE_NODE_KEY] as Value);
+  if (want == null || have == null || have.type !== want.type) {
+    return wanted;
+  }
+  const kept = valueToAttrs(have.attrs as Value);
+  if (kept == null) {
+    return wanted;
+  }
+  return {
+    ...wanted,
+    [INLINE_NODE_KEY]: {
+      type: want.type,
+      attrs: { ...kept, ...(want.attrs as Attrs) },
+    },
+  };
+}
+
 function diffTextStyles(
   schema: Schema,
   current: Delta<string>[],
@@ -1908,7 +1950,7 @@ function diffTextStyles(
       const patch = attributesPatch(
         schema,
         currentRun.attributes ?? {},
-        contentRun.attributes,
+        withStoredAttrs(currentRun.attributes, contentRun.attributes),
       );
       styles.push(
         patch != null
@@ -1973,6 +2015,26 @@ function nodeMarksToAttributes(marks: readonly Mark[]): {
 }
 
 /**
+ * A block's children with each inline node kept in the text that the
+ * block's type refuses (someone turned the block into code while someone
+ * else put a node in it) shown as its character, with the marks the block
+ * allows: the block is shown, and its text keeps the node's style.
+ */
+function asTextWhereRefused(type: NodeType, children: Node[]): Node[] {
+  if (inlineStore !== "text" || !type.inlineContent) {
+    return children;
+  }
+  return children.map((child) =>
+    inText(child) && !type.contentMatch.matchType(child.type)
+      ? child.type.schema.text(
+          INLINE_NODE_CHAR,
+          child.marks.filter((mark) => type.allowsMarkType(mark.type)),
+        )
+      : child,
+  );
+}
+
+/**
  * The inline node that `INLINE_NODE_CHAR` stands for under the style `value`
  * of `INLINE_NODE_KEY`, or null when this schema cannot show it: it has no
  * inline node of that type that holds nothing (another version of the app
@@ -1991,7 +2053,13 @@ function inlineNodeOf(
     return null;
   }
   try {
-    const node = type.create(valueToAttrs(stored!.attrs as Value), null, marks);
+    // Marks that exclude one another (two people's at once) keep the one
+    // the set keeps, as a text's do, rather than hide the node.
+    const set = marks.reduce<readonly Mark[]>(
+      (kept, mark) => mark.addToSet(kept),
+      Mark.none,
+    );
+    const node = type.create(valueToAttrs(stored!.attrs as Value), null, set);
     node.check();
     return node;
   } catch {
@@ -2564,7 +2632,7 @@ function updateInlineChildren(
       gapStart.push(contentOffset);
     }
   });
-  const textOf = (run: Node[]) => run.map((n) => pieceOf(n).insert).join("");
+  const textOf = (run: Node[]) => run.map(insertOf).join("");
 
   const oldCount = oldSeps.length;
   const newCount = newSeps.length;
