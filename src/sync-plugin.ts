@@ -747,8 +747,7 @@ function showLoroEvent(view: EditorView, event: LoroEventBatch) {
     ? keepComposition(view, editorState.doc, tr)
     : undefined;
   view.dispatch(tr);
-  // Only once the view draws this transaction's document.
-  if (kept && view.state.doc === tr.doc) {
+  if (kept) {
     settleComposition(view, kept);
   }
 }
@@ -762,7 +761,9 @@ type ViewInternals = {
 };
 
 /** The view's description of a DOM node, which ProseMirror does not export. */
-type DescribedNode = { pmViewDesc?: { node?: Node | null } };
+type DescribedNode = {
+  pmViewDesc?: { node?: Node | null; nodeDOM?: unknown };
+};
 
 /**
  * Makes `edit` (from lib0's `simpleDiffString`) to `text`, the node an
@@ -793,10 +794,17 @@ function rewrite(
  * kept by the view when one of its pieces matches its old text, and a
  * boundary of a decoration (the other's caret) can put what was written in
  * a piece of its own, drawn apart. The node then shows that text twice: its
- * text is set back to the one the view holds for it.
+ * text is set back to the one the view holds for it, whatever document the
+ * view ended on (the description is of the one it drew). The description is
+ * on the text node, or on a decoration's element around it.
  */
 function settleComposition(view: EditorView, text: Text) {
-  const node = (text as DescribedNode).pmViewDesc?.node;
+  let dom: (globalThis.Node & DescribedNode) | null = text;
+  while (dom && !dom.pmViewDesc && dom !== view.dom) {
+    dom = dom.parentNode;
+  }
+  const desc = dom?.pmViewDesc;
+  const node = desc?.nodeDOM === text ? desc.node : undefined;
   if (node?.isText && node.text !== text.nodeValue && node.text != null) {
     rewrite(view, text, simpleDiffString(text.nodeValue ?? "", node.text));
   }
