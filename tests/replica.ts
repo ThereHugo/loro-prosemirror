@@ -55,6 +55,13 @@ export const schema = new Schema({
       atom: true,
       attrs: { name: { default: "" } },
     },
+    // A second inline node, to put in a mention's place.
+    emoji: {
+      group: "inline",
+      inline: true,
+      atom: true,
+      attrs: { name: { default: "" } },
+    },
     text: { group: "inline" },
   },
   marks: {

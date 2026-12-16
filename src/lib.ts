@@ -1912,15 +1912,15 @@ function withStoredAttrs(
 ): { [key: string]: Attrs } {
   const want = wanted[INLINE_NODE_KEY];
   const have = valueToAttrs(current?.[INLINE_NODE_KEY] as Value);
-  if (want == null || have == null || have.type !== want.type) {
-    return wanted;
-  }
-  const kept = valueToAttrs(have.attrs as Value);
+  const kept = valueToAttrs(have?.attrs as Value);
   // Only for the same node: one with other values of the attributes this
-  // schema has is another node, whose character the text diff took.
-  const wantAttrs = want.attrs as Attrs;
+  // schema has may be another, whose character the text diff took.
+  const wantAttrs = want?.attrs as Attrs | undefined;
   if (
+    want == null ||
+    wantAttrs == null ||
     kept == null ||
+    otherNode(current, wanted) ||
     Object.keys(wantAttrs).some(
       (key) =>
         key in kept &&
@@ -1936,6 +1936,24 @@ function withStoredAttrs(
       attrs: { ...kept, ...(want.attrs as Attrs) },
     },
   };
+}
+
+/**
+ * Whether the inline node `wanted` names is of another type than the one
+ * stored in `current`: the text's diff sees one character for both, so the
+ * character is replaced, not restyled, and what someone else does to the old
+ * node at the same moment (a deletion, a mark) stays with it. A node of the
+ * same type with other attributes is the node changed, as a map's is.
+ */
+function otherNode(
+  current: { [key: string]: unknown } | undefined,
+  wanted: { [key: string]: Attrs },
+): boolean {
+  const want = wanted[INLINE_NODE_KEY];
+  const have = valueToAttrs(current?.[INLINE_NODE_KEY] as Value);
+  return (
+    want != null && typeof have?.type === "string" && have.type !== want.type
+  );
 }
 
 /**
@@ -1965,7 +1983,14 @@ function diffTextStyles(
       currentRun.insert.length - iUsed,
       contentRun.insert.length - jUsed,
     );
-    if (length > 0) {
+    if (length > 0 && otherNode(currentRun.attributes, contentRun.attributes)) {
+      for (let k = 0; k < length; k++) {
+        styles.push(
+          { delete: 1 },
+          { insert: INLINE_NODE_CHAR, attributes: contentRun.attributes },
+        );
+      }
+    } else if (length > 0) {
       // An inline node shown as its character, in a block that cannot hold
       // it (`asTextWhereRefused`), keeps the marks the block does not show.
       // A node this schema does not have is text, whose marks are its own.

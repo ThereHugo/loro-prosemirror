@@ -531,6 +531,41 @@ describe("inline nodes", () => {
           b.check("typed beside");
         });
 
+        it("keeps the node of another type that replaces one while the other deletes or bolds the old one", () => {
+          for (const other of ["delete", "bold"] as const) {
+            const [a, b] = pair(aPeer, bPeer);
+            a.fill(
+              schema.node("paragraph", null, [
+                schema.text("ab"),
+                schema.nodes.mention.create({ name: "A" }),
+                schema.text("cd"),
+              ]),
+            );
+            settle([a, b]);
+            a.dispatch(
+              a.state.tr.replaceWith(
+                1 + 2,
+                1 + 3,
+                schema.nodes.emoji.create({ name: "C" }),
+              ),
+            );
+            b.dispatch(
+              other === "delete"
+                ? b.state.tr.delete(1 + 2, 1 + 3)
+                : b.state.tr.addMark(1 + 2, 1 + 3, schema.marks.bold.create()),
+            );
+            settle([a, b]);
+            expect(marked(a)).toEqual(marked(b));
+            // The bold, put at the node's place, can cover the new node.
+            expect(marked(a).map((c) => c.replace("+bold", ""))).toEqual([
+              "ab",
+              "@C",
+              "cd",
+            ]);
+            a.check(`after ${other}`);
+          }
+        });
+
         it("keeps both inline nodes that two people insert at the same place", () => {
           const [a, b] = pair(aPeer, bPeer);
           a.fill(p("ab"));

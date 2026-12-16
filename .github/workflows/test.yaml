@@ -25,6 +25,10 @@ jobs:
         env:
           LORO_BLOCKS: tree
           LORO_INLINE: text
+      - name: Test, inline nodes in the text
+        run: pnpm run test
+        env:
+          LORO_INLINE: text
       - name: "Report Coverage"
         if: always()
         uses: davelosert/vitest-coverage-report-action@v2
