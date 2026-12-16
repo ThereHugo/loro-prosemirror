@@ -2576,6 +2576,21 @@ function computeChildEqualityFactor(
   );
   const loroChildLength = loroChildren.length;
 
+  // A row drawn in its header's order: its cells are not in Loro's order,
+  // so they count by the containers they are, not by their places.
+  if (isArrangedRow(node)) {
+    const ids = new Set<ContainerID>();
+    for (const child of loroChildren) {
+      if ("node" in child && isContainer(child.node)) ids.add(child.node.id);
+    }
+    let same = 0;
+    node.forEach((cell) => {
+      const id = knownContainer(cell, mapping);
+      if (id != null && ids.has(id)) same++;
+    });
+    return { factor: same, foundMappedChild: same > 0 };
+  }
+
   const nodeChildren = normalizeNodeContent(node);
   const nodeChildLength = nodeChildren.length;
 

@@ -348,6 +348,19 @@ describe.each([
     expect(agree(a, b)).toBe(tree ? "A,B|1!,2|3,4" : "A,B|1,2|3,4");
   });
 
+  it("keeps each cell's text in its cell when one deletes a row and types in the next in one change, after a column moved", () => {
+    const [a, b] = two([table(["A", "B"], ["1", "2"], ["3", "4"])], order);
+    moveColumn(a, 1, 0);
+    typeIn(b, 1, 0, "!");
+    const { doc } = a.state;
+    const at = rowAt(doc, 1);
+    const tr = a.state.tr.delete(at, at + doc.nodeAt(at)!.nodeSize);
+    const cell = cellAt(tr.doc, 1, 1);
+    tr.insertText("?", cell + 1 + tr.doc.nodeAt(cell)!.content.size);
+    a.dispatch(tr);
+    expect(agree(a, b)).toBe("B,A|4,3?");
+  });
+
   it("keeps what one types in a cell of a column the other moves", () => {
     const [a, b] = two([table(["A", "B", "C"], ["1", "2", "3"])], order);
     moveColumn(a, 0, 2);
