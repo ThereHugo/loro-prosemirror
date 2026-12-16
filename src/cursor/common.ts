@@ -18,6 +18,7 @@ import {
 import {
   CHILDREN_KEY,
   ChildList,
+  offsetInArrangedRow,
   ownerOf,
   readKids,
   TREE_KEY,
@@ -752,7 +753,15 @@ export function positionInContainer(
     const shown = new ChildList(list, mapping);
     const upTo = shown.indexInView(typeof at === "number" ? at : index);
     let offset = 0;
-    if (node.inlineContent || node.childCount !== shown.length) {
+    const held = typeof at === "number" ? list.get(at) : undefined;
+    const inRow =
+      held instanceof LoroMap
+        ? offsetInArrangedRow(node, held.id, mapping)
+        : undefined;
+    if (inRow !== undefined) {
+      // A row drawn in its header's order: its cells are not in Loro's.
+      offset = inRow;
+    } else if (node.inlineContent || node.childCount !== shown.length) {
       const end = Math.min(upTo, shown.length);
       for (let i = 0; i < end; i++) {
         const item = shown.get(i);
@@ -865,7 +874,12 @@ function positionInTree(
     if (upTo < 0) {
       return null;
     }
-    const offset = offsetOf(node, shown, items, upTo, mapping);
+    // A row drawn in its header's order: its cells are not in Loro's.
+    const offset =
+      target instanceof LoroMap && target !== map
+        ? (offsetInArrangedRow(node, target.id, mapping) ??
+          offsetOf(node, shown, items, upTo, mapping))
+        : offsetOf(node, shown, items, upTo, mapping);
     if (target === map) {
       return start + offset;
     }

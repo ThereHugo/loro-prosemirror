@@ -1566,11 +1566,14 @@ export function createNodeFromLoroObj(
     }
 
     const attributes = getLoroMapAttributes(obj);
-    const mappedChildren = createChildrenFromLoro(
+    let mappedChildren = createChildrenFromLoro(
       schema,
       getLoroMapChildren(obj, holdsBlocks(type), undefined, mapping),
       mapping,
     );
+    if (type.spec.tableRole === "table") {
+      mappedChildren = arrangeRows(schema, obj, mappedChildren, mapping);
+    }
     try {
       retval = schema.node(type, attributes.toJSON(), mappedChildren);
     } catch (e) {
@@ -1713,6 +1716,238 @@ function createChildrenFromLoro(
     add(createNodeFromLoroObj(schema, child as any, mapping), allIds[index]),
   );
   return done();
+}
+
+// Tables. A table holds rows, and its first row is its header: a row of
+// header cells, each of which says its column by `TABLE_COLUMN_ATTR`, an id
+// of its own. Every other row is drawn in the header's order: for each
+// column, the first cell of the row that names it, or an empty cell where
+// the row has none (made by someone who did not have the column yet), which
+// is written only once someone changes it; then, after the last column, the
+// cells that name no column of the header, or one that an earlier cell of
+// the row already took, in the row's order. The order of the cells inside a
+// row is never read, and never written: moving a column moves its header
+// cell alone. The roles are those of prosemirror-tables, in each type's
+// spec, `tableRole`: "table", "row", "header_cell", "cell".
+
+/** The attribute by which a header cell is a column, and a cell names one. */
+export const TABLE_COLUMN_ATTR = "column";
+
+/** Whether `node` is a row drawn in its header's order: a row of cells, not of header cells. */
+export function isArrangedRow(node: Node): boolean {
+  return (
+    node.type.spec.tableRole === "row" &&
+    node.firstChild != null &&
+    node.firstChild.type.spec.tableRole !== "header_cell"
+  );
+}
+
+/** The rows of a table, each after the header in the header's order. */
+function arrangeRows(
+  schema: Schema,
+  table: LoroNode,
+  rows: Node[],
+  mapping: LoroNodeMapping,
+): Node[] {
+  const header = rows[0];
+  if (
+    header == null ||
+    header.type.spec.tableRole !== "row" ||
+    (header.firstChild != null &&
+      header.firstChild.type.spec.tableRole !== "header_cell")
+  ) {
+    return rows;
+  }
+  const kids = readKids(table, true, mapping);
+  const shown = kids == null ? [] : new ChildList(kids, mapping).toArray();
+  const cellType = Object.values(schema.nodes).find(
+    (type) => type.spec.tableRole === "cell",
+  );
+  if (shown.length !== rows.length || cellType == null) {
+    return rows;
+  }
+  const columns: unknown[] = [];
+  header.forEach((cell) => columns.push(cell.attrs[TABLE_COLUMN_ATTR]));
+  return rows.map((row, index) =>
+    index === 0 || !(shown[index] instanceof LoroMap)
+      ? row
+      : arrangeRow(
+          schema,
+          shown[index] as LoroNode,
+          row,
+          columns,
+          cellType,
+          mapping,
+        ),
+  );
+}
+
+/**
+ * A row in its header's order, `columns`, from its cells in the row's order:
+ * `row` itself when it is drawn so already.
+ */
+function arrangeRow(
+  schema: Schema,
+  obj: LoroNode,
+  row: Node,
+  columns: unknown[],
+  cellType: NodeType,
+  mapping: LoroNodeMapping,
+): Node {
+  const kids = readKids(obj, true, mapping);
+  const cells: Node[] = [];
+  for (const child of kids == null
+    ? []
+    : new ChildList(kids, mapping).toArray()) {
+    if (child instanceof LoroMap) {
+      const built = createNodeFromLoroObj(schema, child as LoroNode, mapping);
+      if (built != null) {
+        cells.push(built);
+      }
+    }
+  }
+  // The cells of each column, in the row's order.
+  const byColumn = new Map<unknown, Node[]>();
+  for (const cell of cells) {
+    const column = cell.attrs[TABLE_COLUMN_ATTR];
+    if (column == null) {
+      continue;
+    }
+    const of = byColumn.get(column);
+    if (of == null) {
+      byColumn.set(column, [cell]);
+    } else {
+      of.push(cell);
+    }
+  }
+  // The empty cells drawn before, kept as the same nodes.
+  const empty = new Map<unknown, Node[]>();
+  row.forEach((cell) => {
+    if (FILLER_NODES.has(cell)) {
+      const column = cell.attrs[TABLE_COLUMN_ATTR];
+      empty.set(column, [...(empty.get(column) ?? []), cell]);
+    }
+  });
+  const taken = new Set<Node>();
+  const out: Node[] = [];
+  for (const column of columns) {
+    const cell = column == null ? undefined : byColumn.get(column)?.shift();
+    if (cell != null) {
+      taken.add(cell);
+      out.push(cell);
+      continue;
+    }
+    let filler = empty.get(column)?.shift();
+    if (filler == null) {
+      filler = cellType.createAndFill({ [TABLE_COLUMN_ATTR]: column })!;
+      FILLER_NODES.add(filler);
+    }
+    out.push(filler);
+  }
+  for (const cell of cells) {
+    if (!taken.has(cell)) {
+      out.push(cell);
+    }
+  }
+  if (
+    out.length === row.childCount &&
+    out.every((cell, index) => cell === row.child(index))
+  ) {
+    return row;
+  }
+  const arranged = row.type.create(row.attrs, out, row.marks);
+  rememberContainer(arranged, obj.id);
+  mapping.set(obj.id, arranged);
+  return arranged;
+}
+
+/**
+ * Writes the cells of a row drawn in its header's order (`isArrangedRow`):
+ * a cell that the change left as it is keeps its container, by identity; a
+ * cell changed takes the container of the cell of its column that it was,
+ * in order; an empty cell drawn and never changed is not written; a new one
+ * goes after the row's last; a cell gone is deleted. No cell is moved.
+ */
+function updateRowCells(
+  obj: LoroNode,
+  node: Node,
+  mapping: LoroNodeMapping,
+  hint: LocalChangeHint | null,
+  moved: ReadonlySet<Node>,
+): void {
+  const list = new ChildList(
+    getLoroMapChildren(obj, true, undefined, mapping),
+    mapping,
+  );
+  const free = new Map<ContainerID, LoroNode>();
+  for (const child of list.toArray()) {
+    if (child instanceof LoroMap) {
+      free.set(child.id, child as LoroNode);
+    }
+  }
+  const paired: (LoroNode | undefined)[] = [];
+  node.forEach((cell, _offset, index) => {
+    const id = knownBefore(cell, mapping, (one) => !free.has(one));
+    if (id != null) {
+      paired[index] = free.get(id);
+      free.delete(id);
+    }
+  });
+  const byColumn = new Map<unknown, LoroNode[]>();
+  for (const child of free.values()) {
+    const column = getLoroMapAttributes(child).get(TABLE_COLUMN_ATTR);
+    byColumn.set(column, [...(byColumn.get(column) ?? []), child]);
+  }
+  node.forEach((cell, _offset, index) => {
+    if (paired[index] != null || FILLER_NODES.has(cell)) {
+      return;
+    }
+    const found = byColumn.get(cell.attrs[TABLE_COLUMN_ATTR])?.shift();
+    if (found != null) {
+      paired[index] = found;
+      free.delete(found.id);
+    }
+  });
+  node.forEach((cell, _offset, index) => {
+    const own = paired[index];
+    if (own != null) {
+      WRITE?.placed.add(own.id);
+      updateLoroMap(own, cell, mapping, hint, moved);
+    } else if (!FILLER_NODES.has(cell)) {
+      createLoroChild(list, null, cell, mapping);
+    }
+  });
+  for (const gone of free.values()) {
+    const index = list.toArray().findIndex((child) => child.id === gone.id);
+    if (index >= 0) {
+      forgetDeleted(gone.id, mapping);
+      list.delete(index, 1);
+    }
+  }
+}
+
+/**
+ * Where the child of `node` that the container `id` holds starts in its
+ * content, for a row drawn in its header's order, whose cells are not in
+ * the order of their containers. Undefined for any other node, or when no
+ * child is that container's.
+ */
+export function offsetInArrangedRow(
+  node: Node,
+  id: ContainerID,
+  mapping: LoroNodeMapping,
+): number | undefined {
+  if (!isArrangedRow(node)) {
+    return undefined;
+  }
+  const held = mapping.get(id);
+  let found: number | undefined;
+  node.forEach((cell, offset) => {
+    if (found === undefined && cell === held) {
+      found = offset;
+    }
+  });
+  return found;
 }
 
 export function createLoroChild(
@@ -2437,7 +2672,12 @@ export function createLoroMap(
 
   const kids = getLoroMapChildren(obj, holdsBlocks(node), undefined, mapping);
   const children = new ChildList(kids, mapping);
+  const arranged = isArrangedRow(node);
   normalizeNodeContent(node).forEach((child, _i) => {
+    // An empty cell drawn for a column the row has no cell for: not written.
+    if (arranged && !Array.isArray(child) && FILLER_NODES.has(child)) {
+      return;
+    }
     if (adopt && kids instanceof TreeKids && !Array.isArray(child)) {
       // A block the change left as it is, wrapped in this new one.
       const found = adoptable(child, kids.tree, kids.parent);
@@ -2883,6 +3123,10 @@ export function updateLoroMapChildren(
 ): void {
   if (node.inlineContent) {
     updateInlineChildren(obj, node, mapping, hint);
+    return;
+  }
+  if (isArrangedRow(node)) {
+    updateRowCells(obj, node, mapping, hint, moved);
     return;
   }
 
@@ -3525,6 +3769,27 @@ export function adoptEditorNodes(
     return;
   }
   const children = new ChildList(list, mapping);
+  if (isArrangedRow(built)) {
+    // Its cells are not in the order of their containers: each is found by
+    // the cell it is a copy of, and an empty cell drawn stays one.
+    const cells = children.toArray();
+    built.forEach((cell, _offset, i) => {
+      const copy = node.child(i);
+      if (copy === cell) {
+        return;
+      }
+      if (FILLER_NODES.has(cell)) {
+        FILLER_NODES.add(copy);
+        return;
+      }
+      const id = knownContainer(cell, mapping);
+      const own = cells.find((child) => child.id === id);
+      if (own instanceof LoroMap) {
+        adoptEditorNodes(own as LoroNode, copy, mapping);
+      }
+    });
+    return;
+  }
   const nodeChildren = normalizeNodeContent(node);
   if (children.length !== nodeChildren.length) {
     return;

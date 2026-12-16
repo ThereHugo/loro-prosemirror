@@ -20,6 +20,7 @@ import { expect, vi } from "vitest";
 
 import {
   createNodeFromLoroObj,
+  isArrangedRow,
   readKids,
   TreeKids,
   LoroSyncPlugin,
@@ -252,8 +253,18 @@ export class Replica {
           nodes[child.get("nodeName") as string] != null,
       );
       const match = shown.length === node.childCount;
+      // A row drawn in its header's order: its cells are not in Loro's, and
+      // each is found by the node its container holds.
+      const arranged = isArrangedRow(node);
+      const mapping = loroSyncPluginKey.getState(this.state)?.mapping;
       node.forEach((child, _offset, index) => {
-        const container = match ? shown[index] : undefined;
+        const container = arranged
+          ? shown.find(
+              (one) => one instanceof LoroMap && mapping?.get(one.id) === child,
+            )
+          : match
+            ? shown[index]
+            : undefined;
         if (!(container instanceof LoroMap)) {
           out.push({ node: child, id: "", parent: map.id });
           unbacked(child, "");

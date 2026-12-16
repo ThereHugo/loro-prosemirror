@@ -14,6 +14,8 @@ export {
   INLINE_NODE_KEY,
   getBlockStore,
   readKids,
+  isArrangedRow,
+  TABLE_COLUMN_ATTR,
   TreeKids,
   type Kids,
   updateLoroToPmState,
