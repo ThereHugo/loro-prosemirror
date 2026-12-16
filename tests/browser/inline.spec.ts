@@ -152,7 +152,9 @@ bothOrders(
   async (open) => {
     const room = await open(page(p("hi ", mention("C"), " there")));
     const [a, b] = room.people;
-    await a.caret(`hi ${AT}| there`);
+    // A click at the mention's edge can select it: the arrows go there.
+    await a.caret(" |there");
+    await a.press("ArrowLeft");
     await b.caret("|hi");
     await b.type(">> ");
     await room.agree("then", {
