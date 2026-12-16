@@ -876,10 +876,9 @@ function positionInTree(
     }
     // A row drawn in its header's order: its cells are not in Loro's.
     const offset =
-      target instanceof LoroMap && target !== map
-        ? (offsetInArrangedRow(node, target.id, mapping) ??
-          offsetOf(node, shown, items, upTo, mapping))
-        : offsetOf(node, shown, items, upTo, mapping);
+      (target instanceof LoroMap && target !== map
+        ? offsetInArrangedRow(node, target.id, mapping)
+        : undefined) ?? offsetOf(node, shown, items, upTo, mapping);
     if (target === map) {
       return start + offset;
     }

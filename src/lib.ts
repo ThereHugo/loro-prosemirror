@@ -1807,27 +1807,15 @@ function arrangeRow(
     }
   }
   // The cells of each column, in the row's order.
-  const byColumn = new Map<unknown, Node[]>();
-  for (const cell of cells) {
-    const column = cell.attrs[TABLE_COLUMN_ATTR];
-    if (column == null) {
-      continue;
-    }
-    const of = byColumn.get(column);
-    if (of == null) {
-      byColumn.set(column, [cell]);
-    } else {
-      of.push(cell);
-    }
-  }
+  const byColumn = Map.groupBy(
+    cells.filter((cell) => cell.attrs[TABLE_COLUMN_ATTR] != null),
+    (cell) => cell.attrs[TABLE_COLUMN_ATTR] as unknown,
+  );
   // The empty cells drawn before, kept as the same nodes.
-  const empty = new Map<unknown, Node[]>();
-  row.forEach((cell) => {
-    if (FILLER_NODES.has(cell)) {
-      const column = cell.attrs[TABLE_COLUMN_ATTR];
-      empty.set(column, [...(empty.get(column) ?? []), cell]);
-    }
-  });
+  const empty = Map.groupBy(
+    row.children.filter((cell) => FILLER_NODES.has(cell)),
+    (cell) => cell.attrs[TABLE_COLUMN_ATTR] as unknown,
+  );
   const taken = new Set<Node>();
   const out: Node[] = [];
   for (const column of columns) {
@@ -1839,7 +1827,9 @@ function arrangeRow(
     }
     let filler = empty.get(column)?.shift();
     if (filler == null) {
-      filler = cellType.createAndFill({ [TABLE_COLUMN_ATTR]: column })!;
+      filler =
+        cellType.createAndFill({ [TABLE_COLUMN_ATTR]: column }) ??
+        cellType.create({ [TABLE_COLUMN_ATTR]: column });
       FILLER_NODES.add(filler);
     }
     out.push(filler);
@@ -1893,16 +1883,17 @@ function updateRowCells(
       free.delete(id);
     }
   });
-  const byColumn = new Map<unknown, LoroNode[]>();
-  for (const child of free.values()) {
-    const column = getLoroMapAttributes(child).get(TABLE_COLUMN_ATTR);
-    byColumn.set(column, [...(byColumn.get(column) ?? []), child]);
-  }
+  // A column none is stored as no attribute, and drawn as null: both null here.
+  const byColumn = Map.groupBy(
+    free.values(),
+    (child): unknown =>
+      getLoroMapAttributes(child).get(TABLE_COLUMN_ATTR) ?? null,
+  );
   node.forEach((cell, _offset, index) => {
     if (paired[index] != null || FILLER_NODES.has(cell)) {
       return;
     }
-    const found = byColumn.get(cell.attrs[TABLE_COLUMN_ATTR])?.shift();
+    const found = byColumn.get(cell.attrs[TABLE_COLUMN_ATTR] ?? null)?.shift();
     if (found != null) {
       paired[index] = found;
       free.delete(found.id);

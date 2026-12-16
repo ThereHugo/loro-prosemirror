@@ -317,6 +317,27 @@ describe.each([
     expect(stored(b)[2]).toEqual(["c0"]);
   });
 
+  it("keeps a cell that names no column one cell when both type in it, in its place", () => {
+    const loose = schema.node("table", null, [
+      schema.node("tableRow", null, [
+        schema.node("tableHeader", { column: "c0" }, text("A")),
+      ]),
+      schema.node("tableRow", null, [
+        schema.node("tableCell", { column: "c0" }, text("1")),
+        schema.node("tableCell", null, text("s")),
+        schema.node("tableCell", null, text("t")),
+      ]),
+    ]);
+    const [a, b] = two([loose, p("")], order);
+    expect(agree(a, b)).toBe("A|1,*s,*t");
+    typeIn(a, 1, 1, "a");
+    typeIn(b, 1, 1, "b");
+    const both = agree(a, b);
+    expect(["A|1,*sab,*t", "A|1,*sba,*t"]).toContain(both);
+    expect(stored(a)[1]).toHaveLength(3);
+    nothingSent(a, b);
+  });
+
   it("drops what one types in a cell of a row the other deletes, and undo brings both back", () => {
     const [a, b] = two([table(["A", "B"], ["1", "2"], ["3", "4"])], order);
     deleteRow(a, 1);
