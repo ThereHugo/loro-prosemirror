@@ -648,6 +648,94 @@ describe("inline nodes", () => {
       expect(a.texts()).toEqual([1]);
     });
 
+    const firstText = (replica: Replica): LoroText =>
+      (
+        (
+          readKids(replica.doc.getMap("doc"), true)!.toArray()[0] as LoroMap
+        ).get("children") as LoroList
+      ).get(0) as LoroText;
+
+    it("keeps both of two marks that exclude one another, put on an inline node by two people", () => {
+      const [a, b] = pair();
+      a.fill(
+        schema.node("paragraph", null, [
+          schema.text("ab"),
+          mention(),
+          schema.text("cd"),
+        ]),
+      );
+      settle([a, b]);
+      a.dispatch(a.state.tr.addMark(1 + 2, 1 + 3, schema.marks.small.create()));
+      b.dispatch(b.state.tr.addMark(1 + 2, 1 + 3, schema.marks.bold.create()));
+      settle([a, b]);
+      expect(marked(a)).toEqual(marked(b));
+      a.caretAt(1 + 1);
+      a.type("X");
+      b.caretAt(1 + 6);
+      b.type("Y");
+      settle([a, b]);
+      const node = firstText(a)
+        .toDelta()
+        .find((d) => d.insert === NODE);
+      expect(Object.keys(node?.attributes ?? {}).sort()).toEqual([
+        "bold",
+        "inlineNode",
+        "small",
+      ]);
+    });
+
+    it("takes away a mark from a character of a node the schema does not have", () => {
+      const [a] = pair();
+      a.fill(
+        schema.node("paragraph", null, [
+          schema.text("abcd", [schema.marks.bold.create()]),
+        ]),
+      );
+      firstText(a).insert(2, NODE);
+      firstText(a).mark({ start: 2, end: 3 }, "inlineNode", {
+        type: "nothing",
+        attrs: {},
+      });
+      firstText(a).mark({ start: 0, end: 5 }, "bold", {});
+      a.doc.commit();
+      const fresh = new Replica("c", 99n, {
+        from: a.doc.export({ mode: "snapshot" }),
+      });
+      fresh.dispatch(fresh.state.tr.removeMark(1, 1 + 5, schema.marks.bold));
+      fresh.check("without bold");
+      expect(
+        firstText(fresh)
+          .toDelta()
+          .some((d) => d.attributes?.bold != null),
+      ).toBe(false);
+    });
+
+    it("gives a node that stays none of the attributes of the node deleted beside it", () => {
+      const [a] = pair();
+      a.fill(
+        schema.node("paragraph", null, [
+          schema.nodes.mention.create({ name: "A" }),
+          schema.nodes.mention.create({ name: "B" }),
+        ]),
+      );
+      // An attribute of another version of the app, on A.
+      firstText(a).mark({ start: 0, end: 1 }, "inlineNode", {
+        type: "mention",
+        attrs: { name: "A", id: "1" },
+      });
+      a.doc.commit();
+      const fresh = new Replica("c", 99n, {
+        from: a.doc.export({ mode: "snapshot" }),
+      });
+      fresh.dispatch(fresh.state.tr.delete(1, 2));
+      fresh.check("after A went");
+      expect(
+        firstText(fresh)
+          .toDelta()
+          .map((d) => d.attributes?.inlineNode),
+      ).toEqual([{ type: "mention", attrs: { name: "B" } }]);
+    });
+
     it("shows an inline node in a block that cannot hold it as its character, and keeps its style and marks", () => {
       const [a] = pair();
       a.fill(schema.node("codeBlock", null, [schema.text("abcd")]));

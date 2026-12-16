@@ -60,6 +60,8 @@ export const schema = new Schema({
   marks: {
     bold: {},
     italic: {},
+    // Excludes bold: of a node made both by two people, one shows.
+    small: { excludes: "bold" },
   },
 });
 

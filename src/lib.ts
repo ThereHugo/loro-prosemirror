@@ -1670,6 +1670,12 @@ function createChildrenFromLoro(
   let hidden: Set<ContainerID> | null = null;
   const add = (built: Node | Node[] | null, id: ContainerID) => {
     if (Array.isArray(built)) {
+      // A text's nodes, read now or kept from the editor's last write.
+      for (const node of built) {
+        if (!node.isText) {
+          readFromText.add(node);
+        }
+      }
       nodes.push(...built);
     } else if (built != null) {
       nodes.push(built);
@@ -1910,7 +1916,17 @@ function withStoredAttrs(
     return wanted;
   }
   const kept = valueToAttrs(have.attrs as Value);
-  if (kept == null) {
+  // Only for the same node: one with other values of the attributes this
+  // schema has is another node, whose character the text diff took.
+  const wantAttrs = want.attrs as Attrs;
+  if (
+    kept == null ||
+    Object.keys(wantAttrs).some(
+      (key) =>
+        key in kept &&
+        !equalityDeep(kept[key] as Value, wantAttrs[key] as Value),
+    )
+  ) {
     return wanted;
   }
   return {
@@ -1952,9 +1968,14 @@ function diffTextStyles(
     if (length > 0) {
       // An inline node shown as its character, in a block that cannot hold
       // it (`asTextWhereRefused`), keeps the marks the block does not show.
+      // A node this schema does not have is text, whose marks are its own.
       const shownAsText =
-        currentRun.attributes?.[INLINE_NODE_KEY] != null &&
         contentRun.attributes[INLINE_NODE_KEY] == null &&
+        inlineNodeOf(
+          schema,
+          currentRun.attributes?.[INLINE_NODE_KEY],
+          Mark.none,
+        ) != null &&
         /^\ufffc+$/.test(currentRun.insert.slice(iUsed, iUsed + length));
       const patch = attributesPatch(
         schema,
@@ -2007,12 +2028,35 @@ function attributesPatch(
   // A style this schema cannot show is left as it is: nobody who cannot see
   // it removes it.
   for (const key of keep ? [] : Object.keys(current)) {
-    if (!(key in wanted) && markFromStyle(schema, key, current[key]) != null) {
-      patch = patch ?? {};
-      patch[key] = null;
+    const mark =
+      key in wanted ? null : markFromStyle(schema, key, current[key]);
+    if (mark == null || excludedOnNode(schema, wanted, mark)) {
+      continue;
     }
+    patch = patch ?? {};
+    patch[key] = null;
   }
   return patch;
+}
+
+/**
+ * Whether `mark` is left out of an inline node only because a mark it has
+ * excludes it (two people's at once, `inlineNodeOf`): it is kept in Loro,
+ * as it is on a text, rather than removed by whoever writes the node.
+ */
+function excludedOnNode(
+  schema: Schema,
+  wanted: { [key: string]: Attrs },
+  mark: Mark,
+): boolean {
+  return (
+    wanted[INLINE_NODE_KEY] != null &&
+    Object.keys(wanted).some(
+      (key) =>
+        key !== mark.type.name &&
+        schema.marks[key]?.excludes(mark.type) === true,
+    )
+  );
 }
 
 function nodeMarksToAttributes(marks: readonly Mark[]): {
@@ -2047,9 +2091,10 @@ function asTextWhereRefused(type: NodeType, children: Node[]): Node[] {
 }
 
 /**
- * The inline nodes read from a character of a LoroText, whatever the store
- * set: only those can be shown as their character, which writes them back
- * as they are. A node kept in a map would be written as text in its place.
+ * The inline nodes of a LoroText's children (`createChildrenFromLoro`),
+ * whatever the store set: only those can be shown as their character, which
+ * writes them back as they are. A node kept in a map would be written as
+ * text in its place.
  */
 const readFromText = new WeakSet<Node>();
 
@@ -2080,7 +2125,6 @@ function inlineNodeOf(
     );
     const node = type.create(valueToAttrs(stored!.attrs as Value), null, set);
     node.check();
-    readFromText.add(node);
     return node;
   } catch {
     return null;
