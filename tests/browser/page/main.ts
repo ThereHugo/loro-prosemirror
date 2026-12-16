@@ -35,13 +35,16 @@ import {
   LoroUndoPlugin,
   redo,
   setBlockStore,
+  setInlineStore,
   undo,
   updateLoroToPmState,
 } from "../../../src";
 import type { DocJson, Harness, Seen, StartOptions } from "./harness";
 
 declare const __LORO_BLOCKS__: string;
+declare const __LORO_INLINE__: string;
 if (__LORO_BLOCKS__ === "tree") setBlockStore("tree");
+if (__LORO_INLINE__ === "text") setInlineStore("text");
 
 const schema = new Schema({
   nodes: {
@@ -63,6 +66,28 @@ const schema = new Schema({
       defining: true,
       parseDOM: [{ tag: "li" }],
       toDOM: () => ["li", 0],
+    },
+    // An inline node that holds nothing, as a mention is: `@` and a name.
+    mention: {
+      group: "inline",
+      inline: true,
+      atom: true,
+      attrs: { name: { default: "" } },
+      parseDOM: [
+        {
+          tag: "span.mention",
+          getAttrs: (dom) => ({ name: dom.dataset.name ?? "" }),
+        },
+      ],
+      toDOM: (node) => [
+        "span",
+        {
+          class: "mention",
+          "data-name": node.attrs.name as string,
+          contenteditable: "false",
+        },
+        `@${node.attrs.name as string}`,
+      ],
     },
     text: { group: "inline" },
   },
@@ -214,6 +239,19 @@ const keys = keymap({
   "Mod-b": toggleMark(schema.marks.bold),
   "Mod-i": toggleMark(schema.marks.italic),
   "Mod-k": toggleMark(schema.marks.link, { href: "https://example.com/" }),
+  // A mention of this person, at the caret or over the selection, with the
+  // marks there, as an editor's picker inserts one.
+  "Mod-e": (state, dispatch) => {
+    dispatch?.(
+      state.tr
+        .replaceSelectionWith(
+          schema.nodes.mention.create({ name: mentionName }),
+          true,
+        )
+        .scrollIntoView(),
+    );
+    return true;
+  },
   Enter: splitListItem(schema.nodes.listItem),
   Tab: sinkListItem(schema.nodes.listItem),
   "Shift-Tab": liftListItem(schema.nodes.listItem),
@@ -287,7 +325,10 @@ function render(doc: Node, markers: Marker[] = []): string[] {
           }
         }
       } else {
-        out += `@${child.type.name}` + at(pos + child.nodeSize);
+        const tag = tagOf(child.marks.map((mark: Mark) => mark.type.name));
+        out +=
+          wrap(tag, `@${(child.attrs.name as string) ?? child.type.name}`) +
+          at(pos + child.nodeSize);
       }
       pos += child.nodeSize;
     });
@@ -372,6 +413,19 @@ function renderDom(root: HTMLElement, nameOf: (peer: string) => string) {
       ) {
         return;
       }
+      if (node.classList.contains("mention")) {
+        // Someone's selection over it styles the node itself.
+        select(
+          node.classList.contains("loro-selection")
+            ? (node.dataset.peer ?? "?")
+            : peer,
+        );
+        // Its own run: `@A` beside the text `x` reads `x@A`, as `render` has it.
+        segments.push({ marker: "" });
+        segments.push({ text: node.textContent ?? "", tag: tagOf(marks) });
+        segments.push({ marker: "" });
+        return;
+      }
       const own = MARK_OF_ELEMENT[node.tagName];
       const inside = node.classList.contains("loro-selection")
         ? (node.dataset.peer ?? "?")
@@ -441,6 +495,8 @@ function renderDom(root: HTMLElement, nameOf: (peer: string) => string) {
 
 let doc: LoroDocType;
 let view: EditorView;
+/** The name a mention inserted here carries: this person's. */
+let mentionName = "";
 let store: CursorEphemeralStore;
 let cursors: Plugin<DecorationSet>;
 const outbox: Uint8Array[] = [];
@@ -466,6 +522,7 @@ function makeBase(json: DocJson): string {
 }
 
 function start(options: StartOptions): void {
+  mentionName = options.name;
   doc = new LoroDoc() as LoroDocType;
   doc.setPeerId(BigInt(options.peer));
   doc.import(fromBase64(options.base));

@@ -29,6 +29,8 @@ export default defineConfig({
   // LORO_BLOCKS=tree: the page keeps blocks in a Loro tree (`setBlockStore`).
   define: {
     __LORO_BLOCKS__: JSON.stringify(process.env.LORO_BLOCKS ?? "list"),
+    // LORO_INLINE=text: inline nodes are characters of the text (`setInlineStore`).
+    __LORO_INLINE__: JSON.stringify(process.env.LORO_INLINE ?? "map"),
   },
   resolve: {
     alias: [{ find: /^loro-crdt$/, replacement: "loro-crdt/base64" }],

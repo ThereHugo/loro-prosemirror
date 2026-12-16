@@ -45,6 +45,57 @@ export function getBlockStore(): "list" | "tree" {
   return blockStore;
 }
 
+/**
+ * Where the binding writes an inline node that holds nothing, such as a
+ * mention or a line break: a container of its own between the LoroTexts of
+ * its block (`"map"`, the default), or one character of the block's
+ * LoroText (`"text"`), `INLINE_NODE_CHAR`, styled with `INLINE_NODE_KEY`.
+ *
+ * In a map the node cuts the text in two LoroTexts: inserted inside a text,
+ * the text after it moves to a new LoroText, and what someone else is typing
+ * there at that moment stays before the node. A mark on the node is not
+ * stored. In the text neither happens: the node is one character among the
+ * others, with its marks as theirs. Both forms are read whatever is set.
+ */
+let inlineStore: "map" | "text" = "map";
+
+export function setInlineStore(kind: "map" | "text"): void {
+  inlineStore = kind;
+}
+
+export function getInlineStore(): "map" | "text" {
+  return inlineStore;
+}
+
+/** The character that stands for an inline node kept in a LoroText. */
+export const INLINE_NODE_CHAR = "￼";
+/**
+ * The style that makes `INLINE_NODE_CHAR` an inline node: its value is the
+ * node's type and attributes, `{ type, attrs }`. Styled `expand: "none"`,
+ * so that nothing typed beside the node takes it.
+ */
+export const INLINE_NODE_KEY = "inlineNode";
+
+/** Whether a node is written as a character of its block's text. */
+const inText = (node: Node): boolean =>
+  inlineStore === "text" && node.isInline && node.isLeaf && !node.isText;
+
+/** Text, or an inline node kept in the text: one run of a LoroText. */
+const isRunPiece = (node: Node): boolean => node.isText || inText(node);
+
+/** A node of a run as a LoroText holds it: its text and its styles. */
+function pieceOf(node: Node): {
+  insert: string;
+  attributes: { [key: string]: Attrs };
+} {
+  const attributes = nodeMarksToAttributes(node.marks);
+  if (node.isText) {
+    return { insert: node.text!, attributes };
+  }
+  attributes[INLINE_NODE_KEY] = { type: node.type.name, attrs: node.attrs };
+  return { insert: INLINE_NODE_CHAR, attributes };
+}
+
 /** Whether a node holds blocks: its children are then blocks of their own. */
 const holdsBlocks = (of: { inlineContent: boolean; isLeaf: boolean }) =>
   !of.inlineContent && !of.isLeaf;
@@ -1537,22 +1588,38 @@ export function createNodeFromLoroObj(
       }
       // The text is shown whatever its marks. A mark this schema does not
       // have is not, and is kept in Loro: see `attributesPatch`.
-      const node = schema.text(
-        delta.insert,
-        Object.entries(delta.attributes ?? {}).flatMap(
-          ([name, value]) => markFromStyle(schema, name, value) ?? [],
-        ),
+      const marks = Object.entries(delta.attributes ?? {}).flatMap(
+        ([name, value]) => markFromStyle(schema, name, value) ?? [],
       );
-      // Runs that differ only by marks that are not shown are one run here.
-      const last = nodes[nodes.length - 1];
-      if (last != null && Mark.sameSet(last.marks, node.marks)) {
-        nodes[nodes.length - 1] = schema.text(
-          last.text! + node.text!,
-          node.marks,
-        );
-      } else {
-        nodes.push(node);
+      const pushText = (text: string) => {
+        if (text === "") {
+          return;
+        }
+        // Runs that differ only by marks that are not shown are one run here.
+        const last = nodes[nodes.length - 1];
+        if (last?.isText && Mark.sameSet(last.marks, marks)) {
+          nodes[nodes.length - 1] = schema.text(last.text! + text, marks);
+        } else {
+          nodes.push(schema.text(text, marks));
+        }
+      };
+      const inline = () =>
+        inlineNodeOf(schema, delta.attributes?.[INLINE_NODE_KEY], marks);
+      if (!delta.insert.includes(INLINE_NODE_CHAR) || inline() == null) {
+        pushText(delta.insert);
+        continue;
       }
+      // Each of its `INLINE_NODE_CHAR` is one node; any other character is
+      // text, though it carries the style.
+      let from = 0;
+      for (let i = 0; i < delta.insert.length; i++) {
+        if (delta.insert[i] === INLINE_NODE_CHAR) {
+          pushText(delta.insert.slice(from, i));
+          nodes.push(inline()!);
+          from = i + 1;
+        }
+      }
+      pushText(delta.insert.slice(from));
     }
     retval = nodes;
   } else {
@@ -1655,10 +1722,7 @@ export function createLoroText(
   const index = pos ?? parentList.length;
   const obj = parentList.insertContainer(index, new LoroText()).getAttached()!;
 
-  const delta: Delta<string>[] = nodes.map((node) => ({
-    insert: node.text!,
-    attributes: nodeMarksToAttributes(node.marks),
-  }));
+  const delta: Delta<string>[] = nodes.map(pieceOf);
   obj.applyDelta(delta);
 
   mapping.set(obj.id, nodes);
@@ -1685,10 +1749,7 @@ export function updateLoroText(
 ) {
   mapping.set(obj.id, nodes);
 
-  const content = nodes.map((p) => ({
-    insert: p.text!,
-    attributes: nodeMarksToAttributes(p.marks),
-  }));
+  const content = nodes.map(pieceOf);
   const { insert, remove, index } = diffText(
     obj.toString(),
     content.map((c) => c.insert).join(""),
@@ -1762,10 +1823,7 @@ function updateLoroTexts(
     return;
   }
 
-  const content: TextRun[] = nodes.map((p) => ({
-    insert: p.text!,
-    attributes: nodeMarksToAttributes(p.marks),
-  }));
+  const content: TextRun[] = nodes.map(pieceOf);
   const before = texts.map((text) => text.toString());
   const { index, remove, insert } = diffText(
     before.join(""),
@@ -1915,6 +1973,33 @@ function nodeMarksToAttributes(marks: readonly Mark[]): {
 }
 
 /**
+ * The inline node that `INLINE_NODE_CHAR` stands for under the style `value`
+ * of `INLINE_NODE_KEY`, or null when this schema cannot show it: it has no
+ * inline node of that type that holds nothing (another version of the app
+ * wrote it), or the node refuses those attributes or marks. The character is
+ * then shown as text, and its style is kept in Loro.
+ */
+function inlineNodeOf(
+  schema: Schema,
+  value: unknown,
+  marks: readonly Mark[],
+): Node | null {
+  const stored = valueToAttrs(value as Value);
+  const type =
+    typeof stored?.type === "string" ? schema.nodes[stored.type] : undefined;
+  if (type == null || !type.isInline || !type.isLeaf || type.isText) {
+    return null;
+  }
+  try {
+    const node = type.create(valueToAttrs(stored!.attrs as Value), null, marks);
+    node.check();
+    return node;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The mark a style of a LoroText stands for, or null when this schema cannot
  * show it: it has no mark of that name, because another version of the app
  * wrote it, or the value does not make a mark of it.
@@ -2033,10 +2118,7 @@ function eqLoroTextsNodes(texts: LoroText[], nodes: Node[]): boolean {
   }
   const schema = nodes[0].type.schema;
   let offset = 0;
-  const runs = nodes.map((node) => ({
-    insert: node.text!,
-    attributes: nodeMarksToAttributes(node.marks),
-  }));
+  const runs = nodes.map(pieceOf);
   for (const text of texts) {
     const part = sliceTextRuns(runs, offset, offset + text.length);
     const delta = text.toDelta();
@@ -2129,7 +2211,7 @@ function normalizeNodeContent(node: Node): (Node | Node[])[] {
   let textNodes: Node[] | null = null;
 
   node.content.forEach((node, _offset, _i) => {
-    if (node.isText) {
+    if (isRunPiece(node)) {
       if (textNodes == null) {
         textNodes = [];
         res.push(textNodes);
@@ -2474,7 +2556,7 @@ function updateInlineChildren(
   let contentOffset = 0;
   node.forEach((child) => {
     contentOffset += child.nodeSize;
-    if (child.isText) {
+    if (isRunPiece(child)) {
       newGaps[newGaps.length - 1].push(child);
     } else {
       newSeps.push(child);
@@ -2482,7 +2564,7 @@ function updateInlineChildren(
       gapStart.push(contentOffset);
     }
   });
-  const textOf = (run: Node[]) => run.map((n) => n.text!).join("");
+  const textOf = (run: Node[]) => run.map((n) => pieceOf(n).insert).join("");
 
   const oldCount = oldSeps.length;
   const newCount = newSeps.length;

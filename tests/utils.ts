@@ -1,6 +1,6 @@
 import { Schema } from "prosemirror-model";
 import { EditorState } from "prosemirror-state";
-import { getBlockStore } from "../src";
+import { getBlockStore, getInlineStore } from "../src";
 import {
   type Kids,
   type LoroNode,
@@ -66,3 +66,7 @@ export function oneMs(): Promise<void> {
  */
 export const byStore = <T>(list: T, tree: T): T =>
   getBlockStore() === "tree" ? tree : list;
+
+/** What a test expects with inline nodes in maps, and in the text. */
+export const byInline = <T>(map: T, text: T): T =>
+  getInlineStore() === "text" ? text : map;

@@ -15,7 +15,12 @@ import type { DocJson, Seen } from "./page/harness";
 // --- Documents ---------------------------------------------------------------
 
 type TextJson = { type: "text"; text: string; marks?: { type: string }[] };
-type Inline = string | TextJson;
+type MentionJson = {
+  type: "mention";
+  attrs: { name: string };
+  marks?: { type: string }[];
+};
+type Inline = string | TextJson | MentionJson;
 type BlockJson = { type: string; content?: unknown[] };
 
 const MARKS: { [letter: string]: { type: string; attrs?: object } } = {
@@ -33,8 +38,16 @@ export const styled = (letters: string, text: string): TextJson => ({
 export const bold = (text: string) => styled("b", text);
 export const italic = (text: string) => styled("i", text);
 export const link = (text: string) => styled("a", text);
+/** A mention of `name`: one inline node, `@name` on the page. */
+export const mention = (name: string, letters = ""): MentionJson => ({
+  type: "mention",
+  attrs: { name },
+  marks: [...letters].map((letter) => MARKS[letter]),
+});
+/** Where a mention is in a snippet that places a caret or a selection. */
+export const AT = "\ufffc";
 
-const inline = (content: Inline[]): TextJson[] =>
+const inline = (content: Inline[]): (TextJson | MentionJson)[] =>
   content
     .filter((part) => part !== "")
     .map((part) =>
@@ -899,6 +912,9 @@ export { expect };
  */
 export const TREE = process.env.LORO_BLOCKS === "tree";
 export const byStore = <T>(list: T, tree: T): T => (TREE ? tree : list);
+export const IN_TEXT = process.env.LORO_INLINE === "text";
+/** What a test expects with inline nodes in maps, and in the text. */
+export const byInline = <T>(map: T, text: T): T => (IN_TEXT ? text : map);
 
 export const bothOrders = (
   title: string,

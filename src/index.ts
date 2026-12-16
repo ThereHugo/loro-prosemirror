@@ -1,4 +1,5 @@
 export { LoroSyncPlugin } from "./sync-plugin";
+export { configLoroTextStyle } from "./text-style";
 export {
   loroSyncPluginKey,
   type LoroSyncPluginProps,
@@ -7,6 +8,10 @@ export {
 export {
   createNodeFromLoroObj,
   setBlockStore,
+  setInlineStore,
+  getInlineStore,
+  INLINE_NODE_CHAR,
+  INLINE_NODE_KEY,
   getBlockStore,
   readKids,
   TreeKids,

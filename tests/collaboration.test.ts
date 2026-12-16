@@ -3,7 +3,7 @@
 // one piece, their caret stays in their text, what they type is kept. That an
 // editor equals its Loro document and that everyone ends up with the same
 // document is checked too, but says nothing about whose text lands where.
-import { Cursor, LoroDoc, LoroList } from "loro-crdt";
+import { Cursor, LoroDoc, LoroList, LoroMap, LoroText } from "loro-crdt";
 import type { Node } from "prosemirror-model";
 import {
   type EditorState,
@@ -35,12 +35,24 @@ import {
   settle,
   team,
 } from "./replica";
-import { loroSyncPluginKey, loroUndoPluginKey, readKids } from "../src";
-import { byStore, storedShape } from "./utils";
+import {
+  getInlineStore,
+  INLINE_NODE_CHAR as NODE,
+  loroSyncPluginKey,
+  loroUndoPluginKey,
+  readKids,
+} from "../src";
+import { byInline, byStore, storedShape } from "./utils";
 import {
   convertPmSelectionToCursors,
   locateCursor,
 } from "../src/cursor/common";
+
+const inText = getInlineStore() === "text";
+
+/** What a test expects when a has the lower peer id, and when b has. */
+const byOrder = <T>(aPeer: bigint, bPeer: bigint, aLower: T, bLower: T): T =>
+  aPeer < bPeer ? aLower : bLower;
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -184,11 +196,12 @@ const act = (replica: Replica, rng: Random): Done => {
     return { kind: "nothing" };
   }
   if (roll < 89) {
-    // Without the marks at the caret: a mark on an inline node is not stored.
+    // With the marks at the caret only where a mark on an inline node is
+    // stored: in the text.
     replica.dispatch(
       state.tr.replaceSelectionWith(
         schema.nodes.mention.create({ name: "m" }),
-        false,
+        byInline(false, true),
       ),
     );
     return {
@@ -358,8 +371,8 @@ describe("typing at the same place", () => {
   });
 });
 
-// Text and inline nodes in one block. An inline node cuts the text of a block
-// into several LoroTexts.
+// Text and inline nodes in one block. In maps an inline node cuts the text of
+// a block into several LoroTexts; in the text it is one of its characters.
 describe("inline nodes", () => {
   const mention = () => schema.nodes.mention.create({ name: "m" });
 
@@ -373,7 +386,9 @@ describe("inline nodes", () => {
     b.caretAt(1 + 6);
     b.type("!");
     settle([a, b]);
-    expect(a.inside()[0].join("|")).toBe(`@|${texts}!`);
+    expect(a.inside()[0].join("|")).toBe(
+      byInline(`@|${texts}!`, `${NODE}${texts}!`),
+    );
     expect(a.text).toBe(b.text);
     a.check("after the mention");
   });
@@ -388,13 +403,15 @@ describe("inline nodes", () => {
       ]),
     );
     settle([a, b]);
-    expect(a.inside()).toEqual([["ab", "@", "cd"]]);
+    expect(a.inside()).toEqual(
+      byInline([["ab", "@", "cd"]], [[`ab${NODE}cd`]]),
+    );
     b.caretAt(1 + 5);
     b.type("X");
     a.dispatch(a.state.tr.delete(1 + 2, 1 + 3));
     settle([a, b]);
-    // Two LoroTexts for one run of text now, each with what it had.
-    expect(a.inside()).toEqual([["ab", "cdX"]]);
+    // In maps two LoroTexts for one run of text now, each with what it had.
+    expect(a.inside()).toEqual(byInline([["ab", "cdX"]], [["abcdX"]]));
     expect(a.text).toBe("abcdX");
     expect(b.text).toBe("abcdX");
     // A caret between the two LoroTexts belongs to the first.
@@ -405,7 +422,7 @@ describe("inline nodes", () => {
     a.type("!");
     settle([a, b]);
     expect(b.text).toBe("ab!?cdX");
-    expect(b.inside()).toEqual([["ab!?", "cdX"]]);
+    expect(b.inside()).toEqual(byInline([["ab!?", "cdX"]], [["ab!?cdX"]]));
   });
 
   it("keeps what one types after an inline node that the other changes", () => {
@@ -422,7 +439,9 @@ describe("inline nodes", () => {
     b.type("X");
     a.dispatch(a.state.tr.setNodeMarkup(1 + 2, undefined, { name: "other" }));
     settle([a, b]);
-    expect(a.inside()).toEqual([["ab", "@", "cdX"]]);
+    expect(a.inside()).toEqual(
+      byInline([["ab", "@", "cdX"]], [[`ab${NODE}cdX`]]),
+    );
     expect(b.state.doc.firstChild?.child(1).attrs.name).toBe("other");
   });
 
@@ -445,7 +464,241 @@ describe("inline nodes", () => {
     a.dispatch(a.state.tr.insertText("Q", 14).delete(5, 10).insertText("b", 4));
     settle([a, b]);
     expect(a.text).toBe(b.text);
-    expect(a.text).toContain("Z");
+    // In the text the block is one LoroText, as a block of text alone is,
+    // and loses "Z" as one does: one change that edits a block, removes the
+    // one before it and edits the one before that is not followed block by
+    // block (the same with `p("ab-cd")`).
+    expect(a.text.includes("Z")).toBe(byInline(true, false));
+  });
+
+  // In the text, the limits of maps that "known limits" states are gone.
+  describe.runIf(inText)("in the text", () => {
+    /** Both orders of peer id. */
+    const orders = [
+      ["a has the lower peer id", 11n, 12n],
+      ["b has the lower peer id", 12n, 11n],
+    ] as const;
+    const marked = (replica: Replica) =>
+      replica.state.doc.firstChild!.content.content.map((child) =>
+        child.isText
+          ? `${child.text}${child.marks.map((m) => `+${m.type.name}`).join("")}`
+          : `@${child.attrs.name}${child.marks.map((m) => `+${m.type.name}`).join("")}`,
+      );
+
+    for (const [order, aPeer, bPeer] of orders) {
+      describe(order, () => {
+        it("keeps what the other types at the end of a text when an inline node is inserted inside it", () => {
+          const [a, b] = pair(aPeer, bPeer);
+          a.fill(p("abcdef"));
+          settle([a, b]);
+          b.caretAt(1 + 6);
+          b.type("!");
+          a.dispatch(a.state.tr.insert(1 + 3, mention()));
+          settle([a, b]);
+          expect(a.inside()).toEqual([[`abc${NODE}def!`]]);
+          expect(marked(b)).toEqual(["abc", "@m", "def!"]);
+          expect(b.state.selection.head).toBe(1 + 8);
+          a.check("after the mention");
+          b.check("after the mention");
+        });
+
+        it("keeps what the other types right after and right before an inline node inserted there", () => {
+          const [a, b] = pair(aPeer, bPeer);
+          a.fill(p("one two"));
+          settle([a, b]);
+          b.caretAt(1 + 4);
+          a.dispatch(a.state.tr.insert(1 + 4, mention()));
+          b.type("X");
+          settle([a, b]);
+          expect(a.text).toBe(b.text);
+          expect(marked(a)).toEqual(
+            byOrder(
+              aPeer,
+              bPeer,
+              ["one ", "@m", "Xtwo"],
+              ["one X", "@m", "two"],
+            ),
+          );
+          // What is typed beside the node is never part of it.
+          a.caretAt(1 + 4 + 1 + 1);
+          a.type("Y");
+          b.caretAt(1 + 4);
+          b.type("Z");
+          settle([a, b]);
+          expect(a.text).toBe(b.text);
+          expect(a.state.doc.firstChild!.childCount).toBe(3);
+          a.check("typed beside");
+          b.check("typed beside");
+        });
+
+        it("keeps both inline nodes that two people insert at the same place", () => {
+          const [a, b] = pair(aPeer, bPeer);
+          a.fill(p("ab"));
+          settle([a, b]);
+          a.dispatch(
+            a.state.tr.insert(
+              1 + 1,
+              schema.nodes.mention.create({ name: "A" }),
+            ),
+          );
+          b.dispatch(
+            b.state.tr.insert(
+              1 + 1,
+              schema.nodes.mention.create({ name: "B" }),
+            ),
+          );
+          settle([a, b]);
+          expect(marked(a)).toEqual(marked(b));
+          expect(
+            marked(a)
+              .filter((c) => c.startsWith("@"))
+              .sort(),
+          ).toEqual(["@A", "@B"]);
+        });
+
+        it("stores a mark put on an inline node, and keeps the other's text around it", () => {
+          const [a, b] = pair(aPeer, bPeer);
+          a.fill(
+            schema.node("paragraph", null, [
+              schema.text("ab"),
+              mention(),
+              schema.text("cd"),
+            ]),
+          );
+          settle([a, b]);
+          b.caretAt(1 + 5);
+          b.type("X");
+          a.dispatch(a.state.tr.addMark(1, 1 + 3, schema.marks.bold.create()));
+          settle([a, b]);
+          expect(marked(b)).toEqual(["ab+bold", "@m+bold", "cdX"]);
+          expect(marked(a)).toEqual(marked(b));
+          a.dispatch(a.state.tr.removeMark(1 + 2, 1 + 3, schema.marks.bold));
+          settle([a, b]);
+          expect(marked(b)).toEqual(["ab+bold", "@m", "cdX"]);
+        });
+
+        it("keeps the other's text when an inline node is changed, removed, and its removal undone", () => {
+          const [a, b] = pair(aPeer, bPeer);
+          a.fill(
+            schema.node("paragraph", null, [
+              schema.text("ab"),
+              mention(),
+              schema.text("cd"),
+            ]),
+          );
+          settle([a, b]);
+          a.dispatch(
+            a.state.tr.setNodeMarkup(1 + 2, undefined, { name: "other" }),
+          );
+          b.caretAt(1 + 3);
+          b.type("X");
+          b.caretAt(1 + 2);
+          b.type("Y");
+          settle([a, b]);
+          expect(marked(a)).toEqual(["abY", "@other", "Xcd"]);
+          vi.advanceTimersByTime(2000);
+          a.dispatch(a.state.tr.delete(1 + 3, 1 + 4));
+          settle([a, b]);
+          expect(marked(b)).toEqual(["abYXcd"]);
+          expect(a.undo()).toBe(true);
+          settle([a, b]);
+          expect(marked(b)).toEqual(["abY", "@other", "Xcd"]);
+          // Typed right after the node brought back: not a part of it.
+          b.caretAt(1 + 4);
+          b.type("Z");
+          settle([a, b]);
+          expect(marked(a)).toEqual(["abY", "@other", "ZXcd"]);
+          a.check("after the undo");
+          b.check("after the undo");
+        });
+
+        it("drops an inline node that one removes while the other changes it", () => {
+          const [a, b] = pair(aPeer, bPeer);
+          a.fill(
+            schema.node("paragraph", null, [
+              schema.text("ab"),
+              mention(),
+              schema.text("cd"),
+            ]),
+          );
+          settle([a, b]);
+          a.dispatch(a.state.tr.delete(1 + 2, 1 + 3));
+          b.dispatch(
+            b.state.tr.setNodeMarkup(1 + 2, undefined, { name: "other" }),
+          );
+          settle([a, b]);
+          expect(marked(a)).toEqual(["abcd"]);
+          expect(marked(b)).toEqual(["abcd"]);
+          a.check("after both");
+          b.check("after both");
+        });
+      });
+    }
+
+    it("keeps one LoroText in a block when inline nodes are added inside its text and removed", () => {
+      const [a] = pair();
+      a.fill(p("hello world"));
+      for (let i = 0; i < 5; i++) {
+        a.caretAt(1 + 2 + i);
+        a.dispatch(a.state.tr.replaceSelectionWith(mention(), false));
+        const at = a.state.selection.head;
+        a.dispatch(a.state.tr.delete(at - 1, at));
+      }
+      expect(a.text).toBe("hello world");
+      expect(a.texts()).toEqual([1]);
+    });
+
+    it("shows as text a character that names no inline node of the schema, or one it refuses", () => {
+      const [a] = pair();
+      a.fill(p("abcd"));
+      const loroText = (() => {
+        for (const block of readKids(
+          a.doc.getMap("doc"),
+          true,
+        )!.toArray() as unknown[]) {
+          const children = (block as LoroMap).get("children") as LoroList;
+          return children.get(0) as LoroText;
+        }
+        throw new Error("no block");
+      })();
+      loroText.insert(1, NODE);
+      loroText.mark({ start: 1, end: 2 }, "inlineNode", {
+        type: "nothing",
+        attrs: {},
+      });
+      loroText.insert(3, NODE);
+      loroText.mark({ start: 3, end: 4 }, "inlineNode", {
+        type: "paragraph",
+        attrs: {},
+      });
+      loroText.insert(5, NODE);
+      loroText.mark({ start: 5, end: 6 }, "inlineNode", {
+        type: "mention",
+        attrs: { name: "ok" },
+      });
+      // A character other than the node's, under its style.
+      loroText.mark({ start: 0, end: 1 }, "inlineNode", {
+        type: "mention",
+        attrs: { name: "no" },
+      });
+      a.doc.commit();
+      const fresh = new Replica("c", 99n, {
+        from: a.doc.export({ mode: "snapshot" }),
+      });
+      expect(marked(fresh)).toEqual([`a${NODE}b${NODE}c`, "@ok", "d"]);
+      fresh.caretAt(1 + 7);
+      fresh.type("!");
+      fresh.check("after typing");
+      // Its styles are kept: nobody who cannot show them takes them away.
+      const delta = (
+        (readKids(fresh.doc.getMap("doc"), true)!.toArray()[0] as LoroMap).get(
+          "children",
+        ) as LoroList
+      ).get(0) as LoroText;
+      expect(
+        delta.toDelta().filter((d) => d.attributes?.inlineNode != null).length,
+      ).toBe(4);
+    });
   });
 });
 
@@ -1457,14 +1710,18 @@ describe("content this schema cannot show", () => {
         settle([a, b]);
         b.dispatch(b.state.tr.insert(1 + 4, newer.nodes.tag.create()));
         settle([a, b]);
-        expect(a.text).toBe("one two");
-        a.caretAt(1 + 7);
+        // In maps it is not shown; in the text it is its character.
+        const shown = byInline("", NODE);
+        expect(a.text).toBe(`one ${shown}two`);
+        a.caretAt(1 + 7 + shown.length);
         a.type("!");
         a.caretAt(1);
         a.type("X");
         agree(a, b, "after a typed");
-        expect(a.text).toBe("Xone two!");
-        expect(b.inside()).toEqual([["Xone ", "@", "two!"]]);
+        expect(a.text).toBe(`Xone ${shown}two!`);
+        expect(b.inside()).toEqual(
+          byInline([["Xone ", "@", "two!"]], [[`Xone ${NODE}two!`]]),
+        );
         expect(a.state.selection.head).toBe(2);
         expect(errors).not.toHaveBeenCalled();
         errors.mockRestore();
@@ -1999,22 +2256,25 @@ describe("known limits", () => {
     ).toBe("hello world");
   });
 
-  it("leaves the text after an inline node that one inserts in the LoroText before it, away from what the other types at its end", () => {
-    // Like Enter: the text after the new node moves to a new LoroText.
-    const [a, b] = pair();
-    a.fill(p("abcdef"));
-    settle([a, b]);
-    b.caretAt(1 + 6);
-    b.type("!");
-    a.dispatch(
-      a.state.tr.insert(1 + 3, schema.nodes.mention.create({ name: "m" })),
-    );
-    settle([a, b]);
-    expect(a.inside()).toEqual([["abc!", "@", "def"]]);
-    expect(b.inside()).toEqual([["abc!", "@", "def"]]);
-  });
+  it.skipIf(inText)(
+    "leaves the text after an inline node that one inserts in the LoroText before it, away from what the other types at its end",
+    () => {
+      // Like Enter: the text after the new node moves to a new LoroText.
+      const [a, b] = pair();
+      a.fill(p("abcdef"));
+      settle([a, b]);
+      b.caretAt(1 + 6);
+      b.type("!");
+      a.dispatch(
+        a.state.tr.insert(1 + 3, schema.nodes.mention.create({ name: "m" })),
+      );
+      settle([a, b]);
+      expect(a.inside()).toEqual([["abc!", "@", "def"]]);
+      expect(b.inside()).toEqual([["abc!", "@", "def"]]);
+    },
+  );
 
-  it("does not store a mark put on an inline node", () => {
+  it.skipIf(inText)("does not store a mark put on an inline node", () => {
     const [a, b] = pair();
     a.fill(
       schema.node("paragraph", null, [
@@ -2086,25 +2346,28 @@ describe("known limits", () => {
     expect(a.text).toBe("wBefore.\nMi!\nne §tail\nAfter.w");
   });
 
-  // The text after an inline node is in a LoroText of its own, which stays
-  // when the node is removed.
-  it("keeps one more LoroText in a block each time an inline node is added inside its text and removed", () => {
-    const [a] = pair();
-    a.fill(p("hello world"));
-    for (let i = 0; i < 5; i++) {
-      a.caretAt(1 + 2 + i);
-      a.dispatch(
-        a.state.tr.replaceSelectionWith(
-          schema.nodes.mention.create({ name: "m" }),
-          false,
-        ),
-      );
-      const at = a.state.selection.head;
-      a.dispatch(a.state.tr.delete(at - 1, at));
-    }
-    expect(a.text).toBe("hello world");
-    expect(a.texts()).toEqual([6]);
-  });
+  // In maps the text after an inline node is in a LoroText of its own, which
+  // stays when the node is removed.
+  it.skipIf(inText)(
+    "keeps one more LoroText in a block each time an inline node is added inside its text and removed",
+    () => {
+      const [a] = pair();
+      a.fill(p("hello world"));
+      for (let i = 0; i < 5; i++) {
+        a.caretAt(1 + 2 + i);
+        a.dispatch(
+          a.state.tr.replaceSelectionWith(
+            schema.nodes.mention.create({ name: "m" }),
+            false,
+          ),
+        );
+        const at = a.state.selection.head;
+        a.dispatch(a.state.tr.delete(at - 1, at));
+      }
+      expect(a.text).toBe("hello world");
+      expect(a.texts()).toEqual([6]);
+    },
+  );
 
   // Each type writes its own attributes; the other's stay in the container,
   // also when the block is next changed by someone.
