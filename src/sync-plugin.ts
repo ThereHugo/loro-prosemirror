@@ -747,7 +747,8 @@ function showLoroEvent(view: EditorView, event: LoroEventBatch) {
     ? keepComposition(view, editorState.doc, tr)
     : undefined;
   view.dispatch(tr);
-  if (kept) {
+  // Only once the view draws this transaction's document.
+  if (kept && view.state.doc === tr.doc) {
     settleComposition(view, kept);
   }
 }
@@ -764,14 +765,17 @@ type ViewInternals = {
 type DescribedNode = { pmViewDesc?: { node?: Node | null } };
 
 /**
- * Changes the text of `text`, the node an input method composes in, to
- * `to`, by inserting and deleting only what differs, unseen by the view:
+ * Makes `edit` (from lib0's `simpleDiffString`) to `text`, the node an
+ * input method composes in, unseen by the view:
  * inserted first, then deleted, so that a range's start at the end of what
  * is deleted goes to the deletion's start, after what was inserted, and the
  * composition never takes in the other's text.
  */
-function rewrite(view: EditorView, text: Text, to: string) {
-  const edit = simpleDiffString(text.nodeValue ?? "", to);
+function rewrite(
+  view: EditorView,
+  text: Text,
+  edit: { index: number; remove: number; insert: string },
+) {
   const write = () => {
     text.insertData(edit.index, edit.insert);
     text.deleteData(edit.index + edit.insert.length, edit.remove);
@@ -794,7 +798,7 @@ function rewrite(view: EditorView, text: Text, to: string) {
 function settleComposition(view: EditorView, text: Text) {
   const node = (text as DescribedNode).pmViewDesc?.node;
   if (node?.isText && node.text !== text.nodeValue && node.text != null) {
-    rewrite(view, text, node.text);
+    rewrite(view, text, simpleDiffString(text.nodeValue ?? "", node.text));
   }
 }
 
@@ -841,13 +845,14 @@ function keepComposition(
   const shown = text.nodeValue ?? "";
   const end = start + shown.length;
   const composed = COMPOSED.get(view);
+  if (composed == null) {
+    return;
+  }
   const caret = selection!.focusOffset;
   const offset =
-    composed == null
-      ? -1
-      : shown.slice(caret - composed.length, caret) === composed
-        ? caret - composed.length
-        : shown.lastIndexOf(composed, caret);
+    shown.slice(caret - composed.length, caret) === composed
+      ? caret - composed.length
+      : shown.lastIndexOf(composed, caret);
   if (offset < 0) {
     return;
   }
@@ -855,12 +860,12 @@ function keepComposition(
   // nor take any of it away.
   const composing = start + offset;
   const first = tr.mapping.mapResult(composing, -1);
-  const last = tr.mapping.mapResult(composing + composed!.length, -1);
+  const last = tr.mapping.mapResult(composing + composed.length, -1);
   if (
     first.pos !== tr.mapping.mapResult(composing, 1).pos ||
     first.deletedAcross ||
     last.deletedAcross ||
-    last.pos - first.pos !== composed!.length
+    last.pos - first.pos !== composed.length
   ) {
     return;
   }
@@ -897,11 +902,18 @@ function keepComposition(
   // than where it was made when characters repeat: checked again here.
   const edit = simpleDiffString(shown, now);
   const editEnd = edit.index + edit.remove;
-  const composedEnd = offset + composed!.length;
+  const composedEnd = offset + composed.length;
   if (edit.index === offset || (edit.index < composedEnd && editEnd > offset)) {
     return;
   }
-  rewrite(view, text as Text, now);
+  // And where the composition then is in the node must be where the
+  // transaction puts it: repeated text can make the diff jump over it.
+  const moved =
+    editEnd <= offset ? offset + edit.insert.length - edit.remove : offset;
+  if (from.pos + moved !== first.pos) {
+    return;
+  }
+  rewrite(view, text as Text, edit);
   return text as Text;
 }
 
