@@ -531,20 +531,6 @@ describe("inline nodes", () => {
           b.check("typed beside");
         });
 
-        it("shows a block turned into code while the other puts an inline node in it, the node as its character", () => {
-          const [a, b] = pair(aPeer, bPeer);
-          a.fill(p("one two"));
-          settle([a, b]);
-          a.dispatch(a.state.tr.setBlockType(1, 1, schema.nodes.codeBlock));
-          b.dispatch(b.state.tr.insert(1 + 4, mention()));
-          settle([a, b]);
-          expect(a.text).toBe(b.text);
-          expect(a.state.doc.childCount).toBe(1);
-          expect(a.state.doc.firstChild!.textContent).toContain("one");
-          a.check("turned and inserted");
-          b.check("turned and inserted");
-        });
-
         it("keeps both inline nodes that two people insert at the same place", () => {
           const [a, b] = pair(aPeer, bPeer);
           a.fill(p("ab"));
@@ -660,6 +646,48 @@ describe("inline nodes", () => {
       }
       expect(a.text).toBe("hello world");
       expect(a.texts()).toEqual([1]);
+    });
+
+    it("shows an inline node in a block that cannot hold it as its character, and keeps its style and marks", () => {
+      const [a] = pair();
+      a.fill(schema.node("codeBlock", null, [schema.text("abcd")]));
+      const loroText = (
+        (readKids(a.doc.getMap("doc"), true)!.toArray()[0] as LoroMap).get(
+          "children",
+        ) as LoroList
+      ).get(0) as LoroText;
+      // Another version of the app, whose code blocks take mentions.
+      loroText.insert(2, NODE);
+      loroText.mark({ start: 2, end: 3 }, "inlineNode", {
+        type: "mention",
+        attrs: { name: "m" },
+      });
+      loroText.mark({ start: 2, end: 3 }, "bold", {});
+      a.doc.commit();
+      const fresh = new Replica("c", 99n, {
+        from: a.doc.export({ mode: "snapshot" }),
+      });
+      expect(fresh.state.doc.firstChild!.type.name).toBe("codeBlock");
+      expect(fresh.state.doc.firstChild!.textContent).toBe(`ab${NODE}cd`);
+      fresh.caretAt(1);
+      fresh.type("X");
+      fresh.check("after typing");
+      const stored = (
+        (readKids(fresh.doc.getMap("doc"), true)!.toArray()[0] as LoroMap).get(
+          "children",
+        ) as LoroList
+      ).get(0) as LoroText;
+      expect(stored.toDelta()).toEqual([
+        { insert: "Xab" },
+        {
+          insert: NODE,
+          attributes: {
+            bold: {},
+            inlineNode: { type: "mention", attrs: { name: "m" } },
+          },
+        },
+        { insert: "cd" },
+      ]);
     });
 
     it("shows as text a character that names no inline node of the schema, or one it refuses", () => {

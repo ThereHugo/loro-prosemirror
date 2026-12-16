@@ -1601,8 +1601,11 @@ export function createNodeFromLoroObj(
       }
       // The text is shown whatever its marks. A mark this schema does not
       // have is not, and is kept in Loro: see `attributesPatch`.
-      const marks = Object.entries(delta.attributes ?? {}).flatMap(
-        ([name, value]) => markFromStyle(schema, name, value) ?? [],
+      // In the schema's order, as `Mark.sameSet` compares them.
+      const marks = Mark.setFrom(
+        Object.entries(delta.attributes ?? {}).flatMap(
+          ([name, value]) => markFromStyle(schema, name, value) ?? [],
+        ),
       );
       const pushText = (text: string) => {
         if (text === "") {
@@ -1893,11 +1896,6 @@ function clearLoroTexts(texts: LoroText[], mapping: LoroNodeMapping) {
 }
 
 /**
- * Computes the minimal delta that restyles `current` (what the LoroText
- * holds) as `content` (what ProseMirror wants). The text of both sides must
- * already be equal. Returns null when the styles already agree everywhere.
- */
-/**
  * The styles `wanted` with an inline node's attributes merged over the ones
  * stored for the same type: an attribute this schema does not have, which
  * another version of the app wrote, is kept, as a map's is (`storedAttrs`).
@@ -1924,6 +1922,11 @@ function withStoredAttrs(
   };
 }
 
+/**
+ * Computes the minimal delta that restyles `current` (what the LoroText
+ * holds) as `content` (what ProseMirror wants). The text of both sides must
+ * already be equal. Returns null when the styles already agree everywhere.
+ */
 function diffTextStyles(
   schema: Schema,
   current: Delta<string>[],
@@ -1947,10 +1950,17 @@ function diffTextStyles(
       contentRun.insert.length - jUsed,
     );
     if (length > 0) {
+      // An inline node shown as its character, in a block that cannot hold
+      // it (`asTextWhereRefused`), keeps the marks the block does not show.
+      const shownAsText =
+        currentRun.attributes?.[INLINE_NODE_KEY] != null &&
+        contentRun.attributes[INLINE_NODE_KEY] == null &&
+        /^\ufffc+$/.test(currentRun.insert.slice(iUsed, iUsed + length));
       const patch = attributesPatch(
         schema,
         currentRun.attributes ?? {},
         withStoredAttrs(currentRun.attributes, contentRun.attributes),
+        shownAsText,
       );
       styles.push(
         patch != null
@@ -1979,12 +1989,13 @@ function diffTextStyles(
 
 /**
  * Computes the attribute changes that turn `current` into `wanted`, or null
- * if they are already equal.
+ * if they are already equal. With `keep`, only adds: nothing is removed.
  */
 function attributesPatch(
   schema: Schema,
   current: { [key: string]: Value | Attrs },
   wanted: { [key: string]: Attrs },
+  keep = false,
 ): { [key: string]: Attrs | null } | null {
   let patch: { [key: string]: Attrs | null } | null = null;
   for (const [key, attrs] of Object.entries(wanted)) {
@@ -1995,7 +2006,7 @@ function attributesPatch(
   }
   // A style this schema cannot show is left as it is: nobody who cannot see
   // it removes it.
-  for (const key of Object.keys(current)) {
+  for (const key of keep ? [] : Object.keys(current)) {
     if (!(key in wanted) && markFromStyle(schema, key, current[key]) != null) {
       patch = patch ?? {};
       patch[key] = null;
@@ -2018,14 +2029,15 @@ function nodeMarksToAttributes(marks: readonly Mark[]): {
  * A block's children with each inline node kept in the text that the
  * block's type refuses (someone turned the block into code while someone
  * else put a node in it) shown as its character, with the marks the block
- * allows: the block is shown, and its text keeps the node's style.
+ * allows: the block is shown, and its text keeps the node's style, and the
+ * marks the block refuses (see `diffTextStyles`).
  */
 function asTextWhereRefused(type: NodeType, children: Node[]): Node[] {
-  if (inlineStore !== "text" || !type.inlineContent) {
+  if (!type.inlineContent) {
     return children;
   }
   return children.map((child) =>
-    inText(child) && !type.contentMatch.matchType(child.type)
+    readFromText.has(child) && !type.contentMatch.matchType(child.type)
       ? child.type.schema.text(
           INLINE_NODE_CHAR,
           child.marks.filter((mark) => type.allowsMarkType(mark.type)),
@@ -2033,6 +2045,13 @@ function asTextWhereRefused(type: NodeType, children: Node[]): Node[] {
       : child,
   );
 }
+
+/**
+ * The inline nodes read from a character of a LoroText, whatever the store
+ * set: only those can be shown as their character, which writes them back
+ * as they are. A node kept in a map would be written as text in its place.
+ */
+const readFromText = new WeakSet<Node>();
 
 /**
  * The inline node that `INLINE_NODE_CHAR` stands for under the style `value`
@@ -2061,6 +2080,7 @@ function inlineNodeOf(
     );
     const node = type.create(valueToAttrs(stored!.attrs as Value), null, set);
     node.check();
+    readFromText.add(node);
     return node;
   } catch {
     return null;
