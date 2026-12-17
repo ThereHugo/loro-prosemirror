@@ -1565,7 +1565,7 @@ export function createNodeFromLoroObj(
       return null;
     }
 
-    const attributes = getLoroMapAttributes(obj);
+    const attributes = readAttributes(getLoroMapAttributes(obj), type);
     let mappedChildren = createChildrenFromLoro(
       schema,
       getLoroMapChildren(obj, holdsBlocks(type), undefined, mapping),
@@ -1575,14 +1575,14 @@ export function createNodeFromLoroObj(
       mappedChildren = arrangeRows(schema, obj, mappedChildren, mapping);
     }
     try {
-      retval = schema.node(type, attributes.toJSON(), mappedChildren);
+      retval = schema.node(type, attributes, mappedChildren);
     } catch (e) {
       // An error occurred while creating the node.
       // This is probably a result of a concurrent action: two people each
       // deleted one of the last two blocks, and the document is left with
       // none. Keep the node, with what the schema requires added to it.
       try {
-        retval = type.createAndFill(attributes.toJSON(), mappedChildren);
+        retval = type.createAndFill(attributes, mappedChildren);
       } catch {
         // Not even then, such as without an attribute the type requires.
         retval = null;
@@ -2796,6 +2796,29 @@ export function getLoroMapAttributes(
   obj: LoroMap,
 ): LoroMap<{ [key: string]: string }> {
   return obj.getOrCreateContainer(ATTRIBUTES_KEY, new LoroMap());
+}
+
+/**
+ * The attributes of a node of `type` its Loro map holds, read one key at a
+ * time: only those the schema has, as `schema.node` takes no others. A
+ * container under one of them (which this binding never writes, though
+ * another version of an app may) is read whole, as `toJSON()` would, so
+ * that its value is shown and written back.
+ *
+ * Not with the map's `toJSON()`: once a document's state passes 1 MiB, Loro
+ * reads the whole document for each call (loro-dev/loro#1434), and a page
+ * read block by block would take time in the square of its size.
+ */
+function readAttributes(attrs: LoroMap, type: NodeType): Attrs {
+  return Object.fromEntries(
+    Object.keys(type.spec.attrs ?? {}).flatMap((key) => {
+      const value: unknown = attrs.get(key);
+      if (value === undefined) {
+        return [];
+      }
+      return [[key, isContainer(value) ? value.toJSON() : value]];
+    }),
+  );
 }
 
 /**

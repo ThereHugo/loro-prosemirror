@@ -1,11 +1,19 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
-import { LoroDoc } from "loro-crdt";
+import {
+  LoroDoc,
+  LoroList,
+  LoroMap,
+  LoroMovableList,
+  LoroText,
+  LoroTree,
+} from "loro-crdt";
 
 import {
   ROOT_DOC_KEY,
   clearChangedNodes,
   createNodeFromLoroObj,
+  getLoroMapAttributes,
   getLoroMapChildren,
   updateLoroToPmState,
   type LoroDocType,
@@ -579,6 +587,90 @@ describe("createNodeFromLoroObj", () => {
           ],
         },
       ],
+    });
+  });
+
+  // Once a document's state passes 1 MiB, a container's `toJSON()` reads the
+  // whole document (loro-dev/loro#1434): read block by block, a large page
+  // would take time in the square of its size.
+  function withoutDeepReads(read: () => void) {
+    const spies = [LoroMap, LoroList, LoroMovableList, LoroText, LoroTree].map(
+      (kind) =>
+        vi.spyOn(kind.prototype, "toJSON").mockImplementation(() => {
+          throw new Error(`a deep read of a ${kind.name}`);
+        }),
+    );
+    try {
+      read();
+      // Also when the error was caught on the way.
+      for (const spy of spies) {
+        expect(spy).not.toHaveBeenCalled();
+      }
+    } finally {
+      for (const spy of spies) {
+        spy.mockRestore();
+      }
+    }
+  }
+
+  test("reads a page from a snapshot without the deep read of a container", () => {
+    const loroDoc: LoroDocType = new LoroDoc();
+    updateLoroToPmState(
+      loroDoc,
+      new Map(),
+      createEditorState(schema, examplePmContent.doc),
+    );
+    loroDoc.commit();
+    const opened: LoroDocType = new LoroDoc();
+    opened.import(loroDoc.export({ mode: "snapshot" }));
+
+    withoutDeepReads(() => {
+      const node = createNodeFromLoroObj(
+        schema,
+        opened.getMap(ROOT_DOC_KEY),
+        new Map(),
+      );
+      expect(node.toJSON()).toEqual(examplePmContent.doc);
+    });
+  });
+
+  test("reads whole a container another version put under an attribute, and no key the schema does not have", () => {
+    const loroDoc: LoroDocType = new LoroDoc();
+    const mapping: LoroNodeMapping = new Map();
+    updateLoroToPmState(
+      loroDoc,
+      mapping,
+      createEditorState(schema, examplePmContent.doc),
+    );
+    const [title] = [...mapping].find(
+      ([, node]) => !Array.isArray(node) && node.type.name === "noteTitle",
+    )!;
+    const attrs = getLoroMapAttributes(
+      loroDoc.getContainerById(title) as LoroMap,
+    );
+    attrs.setContainer("emoji", new LoroText()).insert(0, "🐍");
+    loroDoc.commit();
+    let node = createNodeFromLoroObj(
+      schema,
+      loroDoc.getMap(ROOT_DOC_KEY),
+      new Map(),
+    );
+    // Its value is shown, and would be written back as it is.
+    expect(node.firstChild?.attrs).toEqual({ emoji: "🐍" });
+
+    // A key the schema does not have is not read, nor does it become the
+    // attributes' prototype.
+    attrs.set("emoji", "🦜");
+    attrs.setContainer("other", new LoroList()).push("x");
+    attrs.setContainer("__proto__", new LoroMap()).set("emoji", "🐍");
+    loroDoc.commit();
+    withoutDeepReads(() => {
+      node = createNodeFromLoroObj(
+        schema,
+        loroDoc.getMap(ROOT_DOC_KEY),
+        new Map(),
+      );
+      expect(node.firstChild?.attrs).toEqual({ emoji: "🦜" });
     });
   });
 });
