@@ -295,22 +295,30 @@ const insertView: Command = (state, dispatch) => {
   return true;
 };
 
-/** The selected view block shows the next view, as its view bar does. */
-const nextView: Command = (state, dispatch) => {
-  const { selection } = state;
-  if (
-    !(selection instanceof NodeSelection) ||
-    selection.node.type !== schema.nodes.databaseView
-  ) {
-    return false;
-  }
-  if (dispatch) {
-    const now = VIEWS.indexOf(selection.node.attrs.view as string);
-    const next = VIEWS[(now + 1) % VIEWS.length];
-    dispatch(state.tr.setNodeAttribute(selection.from, "view", next));
-  }
-  return true;
-};
+/** The selected view block shows the view `pick` gives for the one it shows, as its view bar does. */
+const showView =
+  (pick: (now: string) => string): Command =>
+  (state, dispatch) => {
+    const { selection } = state;
+    if (
+      !(selection instanceof NodeSelection) ||
+      selection.node.type !== schema.nodes.databaseView
+    ) {
+      return false;
+    }
+    if (dispatch) {
+      const next = pick(selection.node.attrs.view as string);
+      dispatch(state.tr.setNodeAttribute(selection.from, "view", next));
+    }
+    return true;
+  };
+
+/** The next view. */
+const nextView = showView(
+  (now) => VIEWS[(VIEWS.indexOf(now) + 1) % VIEWS.length],
+);
+/** This person's own view (`v` and their name): one write, as the other's. */
+const ownView = showView(() => `v${mentionName}`);
 
 const keys = keymap({
   "Mod-z": undo,
@@ -334,6 +342,7 @@ const keys = keymap({
   },
   "Mod-g": insertView,
   "Mod-j": nextView,
+  "Mod-Shift-j": ownView,
   Enter: splitListItem(schema.nodes.listItem),
   Tab: sinkListItem(schema.nodes.listItem),
   "Shift-Tab": liftListItem(schema.nodes.listItem),

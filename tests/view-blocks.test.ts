@@ -6,17 +6,15 @@
 // attributes would be. These tests run what an app does with it through the
 // binding, in both orders of peer id, with undo, and with an older version
 // of the app that has no such block. Moving it while the other changes its
-// view keeps the change only in the tree store: `LORO_BLOCKS=tree pnpm test`.
+// view keeps the change only in the tree store (`LORO_BLOCKS=tree`); in a
+// list the block, moved, is a new one, and keeps the view it had.
 import type { Node, Schema } from "prosemirror-model";
 import { Schema as PmSchema } from "prosemirror-model";
 import { NodeSelection, TextSelection } from "prosemirror-state";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { getBlockStore } from "../src";
 import { connect, Replica, schema as base, settle } from "./replica";
-import { storedShape } from "./utils";
-
-const tree = getBlockStore() === "tree";
+import { byStore, storedShape } from "./utils";
 
 /** The newer version's schema: the page's blocks and a view block. */
 const schema: Schema = new PmSchema({
@@ -184,16 +182,17 @@ describe.each([
 
   it("shows one of two views both choose at the same moment in a block, the same for both, and writes it in place", () => {
     const [a, b] = two([p("one"), view("db"), p("two")], order);
-    const before = storedShape(a.doc.getMap("doc"));
+    const before = a.containers();
     showView(a, "db", "board");
     showView(b, "db", "list");
-    const shown = agree(a, b);
-    expect(["one <db:board> two", "one <db:list> two"]).toContain(shown);
-    // One block still: the view is an attribute, never a second block.
+    // Two writes of one attribute at one time: the higher peer id's is kept.
+    expect(agree(a, b)).toBe(
+      order[0] > order[1] ? "one <db:board> two" : "one <db:list> two",
+    );
+    // The same block, in its own container: the view is an attribute,
+    // never a second block.
     expect(a.state.doc.childCount).toBe(3);
-    expect(
-      (storedShape(a.doc.getMap("doc")).children as unknown[]).length,
-    ).toBe((before.children as unknown[]).length);
+    expect(a.containers()).toEqual(before);
   });
 
   it("deletes a block one removes while the other chooses its view, and the undo brings it back for both", () => {
@@ -228,17 +227,27 @@ describe.each([
     expect(agree(a, b)).toBe("one <db:list> <db:board> two!");
   });
 
-  it.runIf(tree)(
-    "keeps the view one chooses in a block the other moves, through undo",
-    () => {
-      const [a, b] = two([view("db"), p("one"), p("two")], order);
-      a.move(0, 2);
-      showView(b, "db", "board");
-      expect(agree(a, b)).toBe("one two <db:board>");
-      expect(a.undo()).toBe(true);
-      expect(agree(a, b)).toBe("<db:board> one two");
-    },
-  );
+  it("keeps one block one moves while the other chooses its view, through undo; the view too in the tree store", () => {
+    const [a, b] = two([view("db"), p("one"), p("two")], order);
+    const blocks = (): number => {
+      let count = 0;
+      a.state.doc.forEach((block) => {
+        if (block.type.name === "databaseView") count++;
+      });
+      return count;
+    };
+    a.move(0, 2);
+    showView(b, "db", "board");
+    // In a list, a move is a new block: the view chosen on the old one is lost.
+    const moved = byStore("one two <db:table>", "one two <db:board>");
+    expect(agree(a, b)).toBe(moved);
+    expect(blocks()).toBe(1);
+    expect(a.undo()).toBe(true);
+    expect(agree(a, b)).toBe(
+      byStore("<db:table> one two", "<db:board> one two"),
+    );
+    expect(blocks()).toBe(1);
+  });
 });
 
 describe.each([

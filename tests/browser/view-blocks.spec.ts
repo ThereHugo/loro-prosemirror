@@ -3,13 +3,14 @@
 // app puts one among a page's blocks (Savoir's specs/databases.md, "In a
 // page"). The test page draws it as `@view(page:view)`; Mod+g puts one of
 // the person's database (`dbA`, `dbB`) after the block the caret is in, and
-// Mod+j shows the next view (table, board, list) in the block selected. The
+// Mod+j shows the next view (table, board, list) in the block selected,
+// Mod+Shift+j the person's own (`vA`, `vB`). The
 // arrows select it from the line before, and Backspace deletes it.
 //
 // Every test also checks what `Room.look` checks: screen, Loro document,
 // selection, logged errors, the same document for both, and each person's
 // cursor drawn where their caret is.
-import { bothOrders, p, page, viewBlock } from "./people";
+import { bothOrders, expect, p, page, viewBlock } from "./people";
 
 bothOrders(
   "a view block put after a line while the other types in it, undone and redone",
@@ -43,28 +44,19 @@ bothOrders(
 
 bothOrders(
   "two view blocks put after the same line at the same moment",
-  async (open) => {
+  async (open, lower) => {
     const room = await open(page(p("one"), p("two")));
     const [a, b] = room.people;
     await a.caret("one|");
     await b.caret("on|e");
     await a.press("Mod+g");
     await b.press("Mod+g");
-    await room.sync();
-    const lines = (await a.see()).lines;
-    // Both kept, in one order for both.
-    if (
-      JSON.stringify(lines) !==
-      JSON.stringify(["one", "@view(dbA:table)", "@view(dbB:table)", "two"])
-    ) {
-      await room.agree("then", {
-        A: ["one|", "@view(dbB:table)", "@view(dbA:table)", "two"],
-      });
-    } else {
-      await room.agree("then", {
-        A: ["one|", "@view(dbA:table)", "@view(dbB:table)", "two"],
-      });
-    }
+    // Both kept, in one order for both: the lower peer id's first.
+    const [first, second] = lower === "A" ? ["dbA", "dbB"] : ["dbB", "dbA"];
+    await room.agree("then", {
+      A: ["one|", `@view(${first}:table)`, `@view(${second}:table)`, "two"],
+      B: ["on|e", `@view(${first}:table)`, `@view(${second}:table)`, "two"],
+    });
     await b.press("Mod+z");
     await room.agree("B undoes", {
       A: ["one|", "@view(dbA:table)", "two"],
@@ -96,28 +88,53 @@ bothOrders(
   },
 );
 
-bothOrders("two views chosen in one block at the same moment", async (open) => {
-  const room = await open(page(p("one"), viewBlock("db"), p("two")));
-  const [a, b] = room.people;
-  await a.caret("one|");
-  await a.press("ArrowRight");
-  await b.caret("one|");
-  await b.press("ArrowRight");
-  await a.press("Mod+j");
-  await b.press("Mod+j", 2);
-  await room.sync();
-  await a.caret("|two");
-  await b.caret("two|");
-  const shown = (await a.see()).lines[1];
-  // One of the two, the same for both, in one block.
-  if (shown !== "@view(db:board)" && shown !== "@view(db:list)") {
-    throw new Error(`A sees ${shown}`);
-  }
-  await room.agree("then", {
-    A: ["one", shown, "|two"],
-    B: ["one", shown, "two|"],
-  });
-});
+bothOrders(
+  "two views chosen in one block, the later write kept",
+  async (open) => {
+    const room = await open(page(p("one"), viewBlock("db"), p("two")));
+    const [a, b] = room.people;
+    await a.caret("one|");
+    await a.press("ArrowRight");
+    await b.caret("one|");
+    await b.press("ArrowRight");
+    await a.press("Mod+j");
+    await b.press("Mod+j", 2);
+    // B's second choice took: B wrote twice, so B's is the later write.
+    await expect
+      .poll(async () => (await b.see()).lines[1])
+      .toBe("@view(db:list)");
+    await room.sync();
+    await a.caret("|two");
+    await b.caret("two|");
+    await room.agree("then", {
+      A: ["one", "@view(db:list)", "|two"],
+      B: ["one", "@view(db:list)", "two|"],
+    });
+  },
+);
+
+bothOrders(
+  "two views chosen in one block at the same moment",
+  async (open, lower) => {
+    const room = await open(page(p("one"), viewBlock("db"), p("two")));
+    const [a, b] = room.people;
+    await a.caret("one|");
+    await a.press("ArrowRight");
+    await b.caret("one|");
+    await b.press("ArrowRight");
+    await a.press("Mod+Shift+j");
+    await b.press("Mod+Shift+j");
+    await room.sync();
+    await a.caret("|two");
+    await b.caret("two|");
+    // One write each at one time: the higher peer id's is kept, for both.
+    const shown = lower === "A" ? "@view(db:vB)" : "@view(db:vA)";
+    await room.agree("then", {
+      A: ["one", shown, "|two"],
+      B: ["one", shown, "two|"],
+    });
+  },
+);
 
 bothOrders(
   "a block deleted while the other chooses its view, and the deletion undone",
