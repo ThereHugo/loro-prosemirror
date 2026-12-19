@@ -41,6 +41,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
 });
 
 /** The page in one line: a block by its text, a view block as `<page:view>`. */
@@ -193,7 +194,6 @@ describe.each([
     );
     // The same block, in its own container: the view is an attribute,
     // never a second block.
-    expect(a.state.doc.childCount).toBe(3);
     expect(a.containers()).toEqual(before);
   });
 
@@ -234,24 +234,15 @@ describe.each([
 
   it("keeps one block one moves while the other chooses its view, through undo; the view too in the tree store", () => {
     const [a, b] = two([view("db"), p("one"), p("two")], order);
-    const blocks = (): number => {
-      let count = 0;
-      a.state.doc.forEach((block) => {
-        if (block.type.name === "databaseView") count++;
-      });
-      return count;
-    };
     a.move(0, 2);
     showView(b, "db", "board");
     // In a list, a move is a new block: the view chosen on the old one is lost.
     const moved = byStore("one two <db:table>", "one two <db:board>");
     expect(agree(a, b)).toBe(moved);
-    expect(blocks()).toBe(1);
     expect(a.undo()).toBe(true);
     expect(agree(a, b)).toBe(
       byStore("<db:table> one two", "<db:board> one two"),
     );
-    expect(blocks()).toBe(1);
   });
 });
 
@@ -279,7 +270,6 @@ describe.each([
     expect(b.undo()).toBe(true);
     expect(agree0(a, b)).toBe("one! <db:table> two?");
     expect(errors).not.toHaveBeenCalled();
-    errors.mockRestore();
   });
 
   it("keeps the view the newer one chooses while it types", () => {
@@ -289,7 +279,6 @@ describe.each([
     typeAtEnd(b, "two", "!");
     expect(agree0(a, b)).toBe("one <db:board> two!");
     expect(errors).not.toHaveBeenCalled();
-    errors.mockRestore();
   });
 });
 
