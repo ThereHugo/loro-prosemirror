@@ -3,7 +3,9 @@
 These tests run the plugins under a real ProseMirror editor in a real browser,
 with two people on one document. They cover marks, lists, undo and redo from
 the keyboard, the cursor of the other person, a block dragged with the mouse,
-paste, and input methods (a composition, as in Japanese or with dead keys).
+paste, input methods (a composition, as in Japanese or with dead keys), and
+a block that holds nothing and stores attributes (a view of a database, as
+an app shows one among a page's blocks: `view-blocks.spec.ts`).
 They run in Chromium, Firefox and WebKit.
 
 ```bash

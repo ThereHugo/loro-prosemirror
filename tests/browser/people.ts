@@ -68,6 +68,12 @@ export const ul = (...items: (BlockJson | string)[]): BlockJson => ({
   type: "bulletList",
   content: items.map((item) => (typeof item === "string" ? li(item) : item)),
 });
+/** A block that shows the view `view` of the database `page`: `@view(page:view)`. */
+export const viewBlock = (page: string, view = "table"): BlockJson =>
+  ({
+    type: "databaseView",
+    attrs: { notebook: "nb", page, view },
+  }) as BlockJson;
 export const page = (...blocks: BlockJson[]): DocJson => ({
   type: "doc",
   content: blocks,

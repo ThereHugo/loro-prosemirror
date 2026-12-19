@@ -14,6 +14,7 @@ import {
 import {
   type Command,
   EditorState,
+  NodeSelection,
   type Plugin,
   TextSelection,
 } from "prosemirror-state";
@@ -45,6 +46,13 @@ declare const __LORO_BLOCKS__: string;
 declare const __LORO_INLINE__: string;
 if (__LORO_BLOCKS__ === "tree") setBlockStore("tree");
 if (__LORO_INLINE__ === "text") setInlineStore("text");
+
+/** A view block as a line: `@view(page:view)`. */
+const viewText = (node: Node): string =>
+  `@view(${String(node.attrs.page)}:${String(node.attrs.view)})`;
+
+/** The views a view block shows in turn. */
+const VIEWS = ["table", "board", "list"];
 
 const schema = new Schema({
   nodes: {
@@ -87,6 +95,40 @@ const schema = new Schema({
           contenteditable: "false",
         },
         `@${node.attrs.name as string}`,
+      ],
+    },
+    // A block that holds nothing and shows a view of a database, as an app
+    // puts one among a page's blocks: it stores the database's page and the
+    // view, and is drawn by the app, here as its two attributes.
+    databaseView: {
+      group: "block",
+      atom: true,
+      selectable: true,
+      attrs: {
+        notebook: { default: null },
+        page: { default: null },
+        view: { default: null },
+      },
+      parseDOM: [
+        {
+          tag: "div.view-block",
+          getAttrs: (dom) => ({
+            notebook: dom.dataset.notebook ?? null,
+            page: dom.dataset.page ?? null,
+            view: dom.dataset.view ?? null,
+          }),
+        },
+      ],
+      toDOM: (node) => [
+        "div",
+        {
+          class: "view-block",
+          "data-notebook": node.attrs.notebook as string,
+          "data-page": node.attrs.page as string,
+          "data-view": node.attrs.view as string,
+          contenteditable: "false",
+        },
+        viewText(node),
       ],
     },
     text: { group: "inline" },
@@ -232,6 +274,44 @@ function dragBlocks(root: HTMLElement): void {
   });
 }
 
+/**
+ * A view block of this person's database (`db` and their name), after the
+ * top-level block the caret is in, as an app's menu inserts one; the caret
+ * stays where it is.
+ */
+const insertView: Command = (state, dispatch) => {
+  const { $from } = state.selection;
+  if ($from.depth < 1) {
+    return false;
+  }
+  if (dispatch) {
+    const block = schema.nodes.databaseView.create({
+      notebook: "nb",
+      page: `db${mentionName}`,
+      view: VIEWS[0],
+    });
+    dispatch(state.tr.insert($from.after(1), block).scrollIntoView());
+  }
+  return true;
+};
+
+/** The selected view block shows the next view, as its view bar does. */
+const nextView: Command = (state, dispatch) => {
+  const { selection } = state;
+  if (
+    !(selection instanceof NodeSelection) ||
+    selection.node.type !== schema.nodes.databaseView
+  ) {
+    return false;
+  }
+  if (dispatch) {
+    const now = VIEWS.indexOf(selection.node.attrs.view as string);
+    const next = VIEWS[(now + 1) % VIEWS.length];
+    dispatch(state.tr.setNodeAttribute(selection.from, "view", next));
+  }
+  return true;
+};
+
 const keys = keymap({
   "Mod-z": undo,
   "Mod-y": redo,
@@ -252,6 +332,8 @@ const keys = keymap({
     );
     return true;
   },
+  "Mod-g": insertView,
+  "Mod-j": nextView,
   Enter: splitListItem(schema.nodes.listItem),
   Tab: sinkListItem(schema.nodes.listItem),
   "Shift-Tab": liftListItem(schema.nodes.listItem),
@@ -356,6 +438,8 @@ function render(doc: Node, markers: Marker[] = []): string[] {
           walk(item, itemPos + 1, indent + (bullet ? "  " : ""), "- ");
           itemPos += item.nodeSize;
         });
+      } else if (child.type === schema.nodes.databaseView) {
+        lines.push(prefix + viewText(child));
       } else {
         lines.push(prefix + `@${child.type.name}`);
       }
@@ -467,6 +551,8 @@ function renderDom(root: HTMLElement, nameOf: (peer: string) => string) {
       }
       if (child.tagName === "P") {
         lines.push(prefix + inline(child));
+      } else if (child.classList.contains("view-block")) {
+        lines.push(prefix + (child.textContent ?? ""));
       } else if (child.tagName === "UL") {
         if (previous === "UL") {
           lines.push(prefix + "~");
