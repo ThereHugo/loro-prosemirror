@@ -10,7 +10,7 @@
 // Every test also checks what `Room.look` checks: screen, Loro document,
 // selection, logged errors, the same document for both, and each person's
 // cursor drawn where their caret is.
-import { bothOrders, expect, p, page, viewBlock } from "./people";
+import { bothOrders, byStore, expect, p, page, viewBlock } from "./people";
 
 bothOrders(
   "a view block put after a line while the other types in it, undone and redone",
@@ -147,6 +147,10 @@ bothOrders(
     await b.press("ArrowRight");
     await a.press("Backspace");
     await b.press("Mod+j");
+    // B's choice took, before B hears of the deletion.
+    await expect
+      .poll(async () => (await b.see()).lines[1])
+      .toBe("@view(db:board)");
     await b.caret("two|");
     await room.agree("then", {
       A: ["one", "|two"],
@@ -155,11 +159,9 @@ bothOrders(
     await a.press("Mod+z");
     await room.sync();
     await a.caret("|two");
-    const back = (await a.see()).lines[1];
-    // Back as one block, with a view one of the two wrote.
-    if (back !== "@view(db:table)" && back !== "@view(db:board)") {
-      throw new Error(`A sees ${back}`);
-    }
+    // Back as one block. In a list the block brought back is a new one: the
+    // view written on the deleted one is lost; the tree keeps it.
+    const back = byStore("@view(db:table)", "@view(db:board)");
     await room.agree("undone", {
       A: ["one", back, "|two"],
       B: ["one", back, "two|"],

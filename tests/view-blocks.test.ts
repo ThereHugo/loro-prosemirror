@@ -160,10 +160,12 @@ describe.each([
     const [a, b] = two([p("one"), p("two")], order);
     insertAfter(a, "one", view("da"));
     insertAfter(b, "one", view("db"));
-    expect([
-      "one <da:table> <db:table> two",
-      "one <db:table> <da:table> two",
-    ]).toContain(agree(a, b));
+    // The lower peer id's first, in both stores.
+    expect(agree(a, b)).toBe(
+      order[0] < order[1]
+        ? "one <da:table> <db:table> two"
+        : "one <db:table> <da:table> two",
+    );
     expect(a.undo()).toBe(true);
     expect(agree(a, b)).toBe("one <db:table> two");
   });
@@ -201,8 +203,11 @@ describe.each([
     showView(b, "db", "board");
     expect(agree(a, b)).toBe("one two");
     expect(a.undo()).toBe(true);
-    // Back as one block, with a view one of the two wrote.
-    expect(["one <db:table> two", "one <db:board> two"]).toContain(agree(a, b));
+    // Back as one block. In a list the block brought back is a new one: the
+    // view written on the deleted one is lost; the tree keeps it.
+    expect(agree(a, b)).toBe(
+      byStore("one <db:table> two", "one <db:board> two"),
+    );
   });
 
   it("keeps a block one removes while the other types in the line before it, through undo", () => {
@@ -269,7 +274,8 @@ describe.each([
         )
         .deleteSelection(),
     );
-    expect(agree0(a, b)).toContain("<db:table>");
+    // One empty line, then the block, once.
+    expect(agree0(a, b)).toBe(" <db:table>");
     expect(b.undo()).toBe(true);
     expect(agree0(a, b)).toBe("one! <db:table> two?");
     expect(errors).not.toHaveBeenCalled();
@@ -277,10 +283,13 @@ describe.each([
   });
 
   it("keeps the view the newer one chooses while it types", () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     const [a, b] = two([p("one"), view("db"), p("two")], [newer, older], base);
     showView(a, "db", "board");
     typeAtEnd(b, "two", "!");
     expect(agree0(a, b)).toBe("one <db:board> two!");
+    expect(errors).not.toHaveBeenCalled();
+    errors.mockRestore();
   });
 });
 
