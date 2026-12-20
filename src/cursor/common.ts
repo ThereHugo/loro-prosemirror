@@ -355,6 +355,11 @@ function sameDecorations(a: DecorationSet, b: DecorationSet): boolean {
   );
 }
 
+/**
+ * The two ends of a selection as Loro cursors, as presence sends them:
+ * undefined for an end the Loro document has no cursor for. `locateCursor`
+ * finds them again.
+ */
 export function convertPmSelectionToCursors(
   pmRootNode: Node,
   selection: Selection,

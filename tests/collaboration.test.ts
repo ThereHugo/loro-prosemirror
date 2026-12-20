@@ -37,16 +37,14 @@ import {
 } from "./replica";
 import {
   getInlineStore,
+  convertPmSelectionToCursors,
   INLINE_NODE_CHAR as NODE,
+  locateCursor,
   loroSyncPluginKey,
   loroUndoPluginKey,
   readKids,
 } from "../src";
 import { byInline, byStore, storedShape } from "./utils";
-import {
-  convertPmSelectionToCursors,
-  locateCursor,
-} from "../src/cursor/common";
 
 const inText = getInlineStore() === "text";
 

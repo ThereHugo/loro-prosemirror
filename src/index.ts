@@ -36,6 +36,7 @@ export type {
   CursorPresenceState,
   CursorUser,
 } from "./cursor/common";
+export { convertPmSelectionToCursors, locateCursor } from "./cursor/common";
 export {
   CursorEphemeralStore,
   LoroEphemeralCursorPlugin,
