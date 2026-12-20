@@ -357,14 +357,17 @@ function sameDecorations(a: DecorationSet, b: DecorationSet): boolean {
 
 /**
  * The two ends of a selection as Loro cursors, as presence sends them:
- * undefined for an end the Loro document has no cursor for. `locateCursor`
- * finds them again.
+ * undefined for an end the Loro document has no cursor for (and an error
+ * logged, unless it is in a node the editor filled in). Each end is bound to
+ * the character after it, so what is typed right after the selection's end
+ * goes before that cursor. The editor and the Loro document must agree when
+ * this is called. `locateCursor` finds them again.
  */
 export function convertPmSelectionToCursors(
   pmRootNode: Node,
   selection: Selection,
   loroState: LoroSyncPluginState,
-) {
+): { anchor: Cursor | undefined; focus: Cursor | undefined } {
   const anchor = absolutePositionToCursor(
     pmRootNode,
     selection.anchor,
@@ -651,6 +654,9 @@ function cursorInChildren(
  * Where a cursor is in the ProseMirror document that `mapping` describes.
  * `exact` is false when what the cursor was bound to is gone (its character
  * or its whole block was deleted): the position is then Loro's best guess.
+ * `rootId` is the container the editor is bound to (the plugin state's
+ * `containerId`), as the plugins pass it; without it, the document's root map
+ * (the plugin's default binding).
  */
 export function locateCursor(
   cursor: Cursor,
