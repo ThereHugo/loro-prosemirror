@@ -357,11 +357,13 @@ function sameDecorations(a: DecorationSet, b: DecorationSet): boolean {
 
 /**
  * The two ends of a selection as Loro cursors, as presence sends them:
- * undefined for an end the Loro document has no cursor for (and an error
- * logged, unless it is in a node the editor filled in). Each end is bound to
- * the character after it, so what is typed right after the selection's end
- * goes before that cursor. The editor and the Loro document must agree when
- * this is called. `locateCursor` finds them again.
+ * undefined for an end the Loro document has no cursor for (an error may be
+ * logged). Each end is bound as presence binds a caret: to the character
+ * after it where there is one, so what is typed right after the selection's
+ * end goes before that cursor. For an empty selection `focus` is `anchor`,
+ * the same object: the caller frees each cursor once. The editor and the
+ * Loro document must agree when this is called. `locateCursor` finds them
+ * again.
  */
 export function convertPmSelectionToCursors(
   pmRootNode: Node,
@@ -656,7 +658,11 @@ function cursorInChildren(
  * or its whole block was deleted): the position is then Loro's best guess.
  * `rootId` is the container the editor is bound to (the plugin state's
  * `containerId`), as the plugins pass it; without it, the document's root map
- * (the plugin's default binding).
+ * (the plugin's default binding). The position is in the document the
+ * binding last wrote, which may be ahead of a given state: check it against
+ * that state's size. A node the editor filled in where Loro has none (a
+ * paragraph after a heading that starts a list item) takes no room in the
+ * count: a position after it, in the same parent, is short by its size.
  */
 export function locateCursor(
   cursor: Cursor,
