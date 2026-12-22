@@ -131,10 +131,8 @@ export const LoroSyncPlugin = (props: LoroSyncPluginProps): Plugin => {
             break;
           case "update-state":
             state = { ...state, ...meta.state };
-            state.doc.commit({
-              origin: "sys:init",
-              timestamp: Date.now(),
-            });
+            // Timed by the document, if it records times (in seconds).
+            state.doc.commit({ origin: "sys:init" });
             // The editor now shows what the Loro document holds: tie the
             // editor's nodes to their containers before the "doc-changed"
             // transaction that follows compares the two. What the schema
@@ -594,7 +592,8 @@ function rescue(view: EditorView, look: "new" | "all") {
   RESCUING.add(view);
   try {
     if (rescueBlocks(state.doc, tree, look, fits)) {
-      state.doc.commit({ origin: RESCUE_ORIGIN, timestamp: Date.now() });
+      // Timed by the document, if it records times (in seconds).
+      state.doc.commit({ origin: RESCUE_ORIGIN });
     }
   } finally {
     RESCUING.delete(view);

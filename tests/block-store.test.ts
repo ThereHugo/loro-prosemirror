@@ -453,6 +453,31 @@ describe.each(orders)(
       expect(outline(a)).toBe(tree ? "-sub2 | -bravo" : "-bravo");
     });
 
+    it("times what it puts back in seconds, as the document times its other changes", () => {
+      const [a, b] = pair(pa, pb);
+      for (const { doc } of [a, b]) doc.setRecordTimestamp(true);
+      a.fill(
+        schema.node("bulletList", null, [
+          schema.node("listItem", null, [p("alpha"), list("sub1")]),
+          item("bravo"),
+        ]),
+      );
+      settle([a, b]);
+      expect(run(a, "sub1", splitListItem(listItem))).toBe(true);
+      a.type("sub2");
+      deleteItem(b, "alpha");
+      agree([a, b], "added under a deleted item");
+      // Loro rounds to the nearest second.
+      const now = Math.ceil(Date.now() / 1000);
+      for (const { doc } of [a, b]) {
+        const times = [...doc.getAllChanges().values()]
+          .flat()
+          .map((change) => change.timestamp);
+        expect(Math.max(...times)).toBeLessThanOrEqual(now);
+        expect(Math.max(...times)).toBeGreaterThan(now - 60);
+      }
+    });
+
     it("puts back sub-items added under two items the other deletes", () => {
       const [a, b] = pair(pa, pb);
       const holding = (text: string, sub: string) =>
