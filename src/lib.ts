@@ -359,6 +359,23 @@ function blockTreeAbove(container: { parent(): unknown }): LoroTree | null {
 }
 
 /**
+ * How many random bytes end the fractional index of each block. Without any,
+ * blocks that two people put at one place at one time get the same index.
+ * Loro cannot put a block between two of one index without moving the second
+ * as well, whoever wrote it, to an index that its author may just have given
+ * the block after it; which of those two comes first then goes by which was
+ * moved last, so an undo and a redo of the change turned them around.
+ */
+const INDEX_JITTER = 2;
+
+/** `tree`, a tree of blocks, set to give its blocks indexes of their own. */
+function spread(tree: LoroTree): LoroTree {
+  // Kept by the document, not stored in it: set each time a page is read.
+  tree.enableFractionalIndex(INDEX_JITTER);
+  return tree;
+}
+
+/**
  * The tree that holds the blocks under `obj`, if they are in one: `obj` is
  * the data of a node of that tree, or the map that holds the tree.
  */
@@ -372,7 +389,7 @@ function treeUnder(
   }
   const own: unknown = obj.get(TREE_KEY);
   if (own instanceof LoroTree) {
-    return { tree: own, parent: undefined };
+    return { tree: spread(own), parent: undefined };
   }
   // Only for a page with no blocks yet: one that keeps them in lists stays
   // as it is, down to the blocks added to it.
@@ -383,7 +400,7 @@ function treeUnder(
     !(obj.get(CHILDREN_KEY) instanceof LoroList)
   ) {
     return {
-      tree: obj.setContainer(TREE_KEY, new LoroTree()),
+      tree: spread(obj.setContainer(TREE_KEY, new LoroTree())),
       parent: undefined,
     };
   }

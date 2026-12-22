@@ -10,7 +10,15 @@
 // Every test also checks what `Room.look` checks: screen, Loro document,
 // selection, logged errors, the same document for both, and each person's
 // cursor drawn where their caret is.
-import { bothOrders, byStore, expect, p, page, viewBlock } from "./people";
+import {
+  bothOrders,
+  byStore,
+  expect,
+  p,
+  page,
+  TREE,
+  viewBlock,
+} from "./people";
 
 bothOrders(
   "a view block put after a line while the other types in it, undone and redone",
@@ -51,8 +59,11 @@ bothOrders(
     await b.caret("on|e");
     await a.press("Mod+g");
     await b.press("Mod+g");
-    // Both kept, in one order for both: the lower peer id's first.
-    const [first, second] = lower === "A" ? ["dbA", "dbB"] : ["dbB", "dbA"];
+    // Both kept, in one order for both: in a list the lower peer id's first,
+    // in a tree either.
+    await room.sync();
+    const aFirst = TREE ? (await a.mine())[1].includes("dbA") : lower === "A";
+    const [first, second] = aFirst ? ["dbA", "dbB"] : ["dbB", "dbA"];
     await room.agree("then", {
       A: ["one|", `@view(${first}:table)`, `@view(${second}:table)`, "two"],
       B: ["on|e", `@view(${first}:table)`, `@view(${second}:table)`, "two"],

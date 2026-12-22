@@ -689,9 +689,13 @@ describe.each(orders)(
       expect(b.undo()).toBe(true);
       expect(b.undo()).toBe(false);
       agree([a, b], "after the undo");
-      expect(outline(a)).toBe(
-        tree ? "-bravo | -alpha | -charlie" : "-alpha | -charlie",
-      );
+      // The block put back took the place of the deleted one: either of the
+      // two can be first now that both are there.
+      expect(
+        tree
+          ? ["-alpha | -bravo | -charlie", "-bravo | -alpha | -charlie"]
+          : ["-alpha | -charlie"],
+      ).toContain(outline(a));
     });
   },
 );

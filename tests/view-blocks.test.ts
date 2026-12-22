@@ -161,12 +161,13 @@ describe.each([
     const [a, b] = two([p("one"), p("two")], order);
     insertAfter(a, "one", view("da"));
     insertAfter(b, "one", view("db"));
-    // The lower peer id's first, in both stores.
-    expect(agree(a, b)).toBe(
-      order[0] < order[1]
-        ? "one <da:table> <db:table> two"
-        : "one <db:table> <da:table> two",
-    );
+    const daFirst = "one <da:table> <db:table> two";
+    const dbFirst = "one <db:table> <da:table> two";
+    // In a list the lower peer id's first. In a tree each has an index that
+    // ends at random: either can be first.
+    expect(
+      byStore([order[0] < order[1] ? daFirst : dbFirst], [daFirst, dbFirst]),
+    ).toContain(agree(a, b));
     expect(a.undo()).toBe(true);
     expect(agree(a, b)).toBe("one <db:table> two");
   });
