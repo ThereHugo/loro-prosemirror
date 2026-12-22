@@ -40,6 +40,14 @@ const editor = new EditorView(editorDom, {
 
 https://github.com/loro-dev/prosemirror/assets/18425020/d0f01760-b76c-43b5-b7f7-b0b224130d9d
 
+## Version of loro-crdt
+
+`loro-crdt` 1.19.0 or later is required, also with the default list store. The
+tree store (`setBlockStore("tree")`) ends the fractional index of each block with
+random bytes, so that one person's change never reorders another's blocks:
+before 1.18.0 Loro could panic on such indexes, and before 1.19.0 it gave everyone
+the same bytes.
+
 ## Syncing more than one editor instance
 
 In case you want to sync multiple ProseMirror editor instances to the same Loro document, you can define for each ProseMirror editor the [Container ID](https://loro.dev/docs/advanced/cid) into which the editor's content will be stored:
