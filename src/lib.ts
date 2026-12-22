@@ -363,8 +363,16 @@ function blockTreeAbove(container: { parent(): unknown }): LoroTree | null {
  * blocks that two people put at one place at one time get the same index.
  * Loro cannot put a block between two of one index without moving the second
  * as well, whoever wrote it, to an index that its author may just have given
- * the block after it; which of those two comes first then goes by which was
- * moved last, so an undo and a redo of the change turned them around.
+ * the block after it. Which of those two comes first then goes by which was
+ * moved last: the change could turn them around, and so could its undo or
+ * its redo.
+ *
+ * Loro draws the bytes from a generator seeded with the peer id: they differ
+ * between people, and are the same each time one peer id makes the same
+ * changes. Before loro-crdt 1.19.0 they were the same for everyone.
+ *
+ * Blocks that have one index already, from before this or from a client
+ * without it, keep it, and can still be turned around.
  */
 const INDEX_JITTER = 2;
 
@@ -389,7 +397,10 @@ function treeUnder(
   }
   const own: unknown = obj.get(TREE_KEY);
   if (own instanceof LoroTree) {
-    return { tree: spread(own), parent: undefined };
+    // Only the tree of a node of the editor's document: a map of the app's
+    // own, as in a block's attributes, can keep a tree under the same key.
+    const ours = typeof obj.get(NODE_NAME_KEY) === "string";
+    return { tree: ours ? spread(own) : own, parent: undefined };
   }
   // Only for a page with no blocks yet: one that keeps them in lists stays
   // as it is, down to the blocks added to it.

@@ -1,9 +1,9 @@
 // The order of the blocks when two people add blocks at one place at one
 // time, and one of them goes on, undoes and redoes.
-import type { LoroMap, LoroTree } from "loro-crdt";
+import { LoroDoc, LoroMap, LoroTree } from "loro-crdt";
 import { splitBlock } from "prosemirror-commands";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getBlockStore } from "../src";
+import { getBlockStore, readKids } from "../src";
 import { p, pair, settle, type Replica } from "./replica";
 
 beforeEach(() => {
@@ -105,3 +105,39 @@ for (const peers of [
     );
   });
 }
+
+// Loro draws the end of each index from the peer id: many ids, many draws.
+it("keeps the order of the other's through an undo and a redo for many peer ids", () => {
+  const wrong: string[] = [];
+  for (let i = 0; i < 400; i++) {
+    const low = BigInt(1000 + i * 2);
+    const peers: [bigint, bigint] =
+      i % 2 === 0 ? [low, low + 1n] : [low + 1n, low];
+    const [a, b] = bothEnter(peers);
+    b.type(" and more");
+    enter(b);
+    b.type("B1");
+    enter(a);
+    settle([a, b]);
+    for (const step of ["merge", "undo", "redo"] as const) {
+      if (step !== "merge") {
+        a[step]();
+        settle([a, b]);
+      }
+      if (lines(a)?.join() !== "start,B0,B1,end" || a.text !== b.text) {
+        wrong.push(`${step}, peers ${peers.join(" and ")}`);
+      }
+    }
+  }
+  expect(wrong).toEqual([]);
+}, 60_000);
+
+it("leaves the indexes of a tree of the app's own as the app set them", () => {
+  const doc = new LoroDoc();
+  doc.setPeerId(11n);
+  const own = doc.getMap("app").setContainer("tree", new LoroTree());
+  own.enableFractionalIndex(0);
+  readKids(doc.getMap("app") as LoroMap, true);
+  // One byte and the end mark at most: nothing random after it.
+  expect(own.createNode().fractionalIndex()).toBe("80");
+});
