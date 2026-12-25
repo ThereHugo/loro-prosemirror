@@ -272,7 +272,7 @@ describe("an editor without the focus", () => {
   });
 });
 
-// A store that was destroyed takes its state away and sets nothing more.
+// A store that is destroyed takes its state away and sets nothing more.
 describe("a store that is destroyed", () => {
   test("while a caret move waits for its millisecond: others see no cursor, and its timer stays stopped", async () => {
     for (let i = 0; i < TIMES; i++) {
@@ -285,8 +285,8 @@ describe("a store that is destroyed", () => {
       a.shared.store.destroy();
       await wait(5);
       expect(a.seenByOthers()).toBe(null);
-      // The interval loro-crdt 1.20.0 runs while a store holds a state. Its
-      // 1.10.2 does not clear the field on `destroy`.
+      // The interval loro-crdt runs while a store holds a state, up to 1.21.1.
+      // Later versions keep it out of reach, and throw at a use after `destroy`.
       expect(
         (a.shared.store as unknown as { timer?: unknown }).timer,
       ).toBeUndefined();
@@ -318,20 +318,19 @@ describe("a store that is destroyed", () => {
     }
   });
 
-  test("before its editor: the cursor is taken away at the next caret move, and nothing is sent after", async () => {
+  test("before its editor: the cursor is taken away, and nothing is sent after", async () => {
     const a = await editor();
     a.caretAt(4);
     await wait(5);
     a.shared.store.destroy();
     await wait(5);
-    expect(a.seenByOthers()).toBe(4);
-    a.caretAt(10);
-    await wait(5);
     expect(a.seenByOthers()).toBe(null);
     const sent = a.shared.sent.length;
     a.caretAt(12);
     a.touch();
-    a.touch();
+    a.blur();
+    a.shared.store.destroy();
+    a.destroy();
     await wait(5);
     expect(a.shared.sent.length).toBe(sent);
   });

@@ -37,6 +37,9 @@ export class CursorEphemeralStore extends EphemeralStore<CursorEphemeralStateMap
   }
 
   setLocal(state: CursorPresenceState) {
+    if (this.destroyed) {
+      return;
+    }
     if (this.waiting == null && Date.now() > this.wroteAt) {
       this.write(state);
       return;
@@ -52,25 +55,44 @@ export class CursorEphemeralStore extends EphemeralStore<CursorEphemeralStateMap
       setTimeout(this.writeWaiting, 1);
       return;
     }
+    if (this.destroyed) {
+      this.end();
+      return;
+    }
     const state = this.waiting!;
     this.waiting = undefined;
     this.write(state);
   };
 
+  /**
+   * Takes the local state away, which would otherwise leave others with a
+   * cursor that nothing will remove, and sets nothing more. The removal has
+   * its millisecond too, so loro-crdt's store can end a moment later: from
+   * 1.21.2 it throws at any use after that. An editor that lives on reads no
+   * state from here on.
+   */
   destroy() {
+    if (this.destroyed) {
+      return;
+    }
     this.destroyed = true;
+    if (this.waiting != null) {
+      // Its timer ends the store.
+      this.waiting = undefined;
+      return;
+    }
+    this.writeWaiting();
+  }
+
+  private end() {
+    if (this.get(this.peer) != null) {
+      this.delete(this.peer);
+    }
     super.destroy();
   }
 
   private write(state: CursorPresenceState) {
-    // A store that was destroyed sets nothing more, and takes away the state
-    // it has: an editor that lives on, or one destroyed a moment before,
-    // would otherwise leave others with a cursor that nothing will remove.
-    if (this.destroyed && this.get(this.peer) == null) {
-      // Nothing to take away: an editor that lives on asks at each update.
-      return;
-    }
-    if (this.destroyed || (!state.anchor && !state.focus && !state.user)) {
+    if (!state.anchor && !state.focus && !state.user) {
       this.delete(this.peer);
     } else {
       this.set(this.peer, {
@@ -85,6 +107,9 @@ export class CursorEphemeralStore extends EphemeralStore<CursorEphemeralStateMap
 
   /** The local state, or the one that is waiting to be set. */
   getLocal(): CursorPresenceState | undefined {
+    if (this.destroyed) {
+      return undefined;
+    }
     if (this.waiting != null) {
       return this.waiting;
     }
@@ -102,6 +127,9 @@ export class CursorEphemeralStore extends EphemeralStore<CursorEphemeralStateMap
 
   getAll(): { [peer in PeerID]: CursorPresenceState } {
     const ans: { [peer in PeerID]: CursorPresenceState } = {};
+    if (this.destroyed) {
+      return ans;
+    }
     for (const [peer, state] of Object.entries(this.getAllStates())) {
       if (!state) {
         continue;
